@@ -54,7 +54,7 @@ Full planning documents:
 | `scenarios/` | Four public scenario JSONs: `pub_01_valley_ops`, `pub_02_gale_corridor`, `pub_03_cold_chain_surge`, `pub_04_frontier_relay`. |
 | `viewer/` | Offline Viewer v2 replay console and sprite assets. |
 | `docs/` | Planning documents, progress log, and original game references (`API_REFERENCE.md`, `RULES_AND_SCORING.md`, `DEBUGGING_AND_TOOLING.md`). |
-| `rl/` | Planned RL implementation package: forward model, env wrapper, scenario generator, reward module, scheduler, motion planner, candidate generator, policy, training, evaluation, recruiter. |
+| `rl/` | RL implementation package: implemented forward model, training env wrapper, scenario generator, reward module, evaluation harness; planned scheduler, motion planner, candidate generator, policy, training, recruiter. |
 | `tests/` | Planned unit/regression tests (`unittest`). |
 | `Decode_the_Storm_Final_Round_Guide.pdf` | Original event guide PDF. |
 
