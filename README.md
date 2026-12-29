@@ -109,3 +109,13 @@ venv/bin/python -m rl.train --help
 ```
 
 Note: `run.py --all` executes the controller unsandboxed, while `run.py --check` applies the original event sandbox and import whitelist. Since only CPU limits matter for this project, `--check` is optional once the controller imports local `rl/` modules or uses NumPy weight loading.
+
+## V2 Roadmap (Planned)
+
+Confirmed v2 findings and WPs are documented in [`docs/PLAN.md`](docs/PLAN.md) section 3.6 and [`docs/WORK-PROCESS.md`](docs/WORK-PROCESS.md):
+
+- **Storm/surge model:** storms and surges are soft speed/battery hazards (`0.55x` speed inside, `2.4x` drain on storm-hit/hover/deliver), not instant crashes; route planning may cross them when mission energy/reserve to a safe pad remains feasible. Zero crashes remains the primary objective.
+- **NFZ routing:** NFZs stay hard-avoided; mid-route NFZ warnings/activation trigger immediate forward tangent course correction instead of backtracking toward pickup.
+- **Recon continuation:** after scanning, recon-capable drones evaluate payload fit and conservative energy/reserve to pick up revealed packages and deliver before charging/returning.
+- **Adaptive recruiter + heavy soft guarantee:** recruit `HEAVY` when a valid heavy-inclusive draft fits budget/max size; train/evaluate mixed fleets.
+- **WPs:** WP-19 initial retrained v2 weights first, then WP-20 storm/NFZ route planner, WP-21 mission scheduler/recon continuation, WP-22 adaptive recruiter v2, WP-23 alignment retrain/hardening/final acceptance.

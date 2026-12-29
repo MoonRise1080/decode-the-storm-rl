@@ -500,3 +500,19 @@
   - All prior WP acceptance criteria remain satisfied: heuristic and policy test baselines pass, policy beats heuristic WP-12 baseline (public 342.78 -> 452.42; validation 265.51 -> 316.57), recruiter improves validation over WP-16 (300.35 -> 316.57) with public unchanged, zero safety events on all public + fixed validation maps, CPU limits comfortably met, deterministic runs verified.
   - Known limitations documented in WP-17: recruiter prior tuned for run4 policy (heuristic-only fallback validation 245.96; public heuristic 342.78 unchanged); non-validation extra seed suite (500000..500015) had policy-side 1 crash / 10 NFZ events; weaker validation maps remain gen_900012/gen_900004/gen_900015 (~274-293) but all above prior worst-map baseline. Future work could add more PPO training/worst-map oversampling or a learned recruiter prior, but no blocking issues remain.
 - **Handoff:** Project complete. Full history, commands, score tables, and known limitations are recorded in `docs/PROGRESS.md`.
+
+## V2 Planning — Storm/NFZ/Recon/Heavy findings and WP-19…WP-23 roadmap
+- **Status:** DONE (planning/documentation only)
+- **Date:** 2026-12-30
+- **Findings confirmed by user:**
+  - Storm/surge behavior in v1 is over-conservative: storms/surges only apply `0.55x` speed inside and `2.4x` battery drain on storm-hit/hover/deliver; they do not crash directly. V1 motion planner (`storm_penalty=300`, ring detours), scheduler (`_route_estimate` 2.4x whole-route), and policy mask (`_move_energy_estimate` straight-line multiplier) reject/avoid storm crossings even when the mission is energy-feasible and leave drones stuck around storm-covered hubs/pads. Drones touching storms en route must continue if reserve remains feasible, otherwise divert to a reachable safe pad.
+  - NFZ routing in v1 is greedy one-step ring-point selection, causing a drone to backtrack toward pickup/origin when an NFZ appears mid-route instead of immediate forward course correction around it; NFZs must remain hard-avoided with persistent forward route/tangent replanning.
+  - Recon drones in v1 can immediately charge/return to pad after scanning instead of picking up a feasible revealed package. Recon continuation must evaluate payload capacity and conservative energy plan (storm/surge/wind forecast + reserve to safe pad) and pick/deliver before charging when feasible; heavy orders go to capable drones/relay.
+  - Recruiter v1 explicitly set `heavy_utility=0.0` and public drafts had no HEAVY. V2 recruiter must be adaptive config-only with a soft guarantee of at least one HEAVY when a valid heavy-inclusive draft fits budget/max fleet size; policy training must include mixed/heavy drafts.
+  - Primary target is always **no crashes**; reserve/safety constraints dominate storm crossings.
+- **Decisions taken (user-confirmed):**
+  - Adaptive recruiter with soft heavy guarantee.
+  - Retrain v2 weights first, then implement planner/scheduler/recruiter improvements (WP-19 first, WP-20 planner, WP-21 scheduler/recon, WP-22 recruiter, WP-23 alignment retrain/hardening/final acceptance).
+  - Add WPs from WP-19 onward for v2 and update `docs/PLAN.md` with these findings.
+- **Files modified:** `docs/PLAN.md` (section 3.6 V2 findings/requirements + milestone 7), `docs/WORK-PROCESS.md` (new Phase 6 WPs WP-19…WP-23 + summary table), `docs/PROGRESS.md` (this entry), `AGENT.md`, `README.md` (v2 roadmap note).
+- **Remaining substeps / next WP:** begin **WP-19 — V2 feature schema and initial retrained weights** (v2 feature/version, training config/curriculum/domain randomization, initial retrained weight artifact, tests, and evaluation).

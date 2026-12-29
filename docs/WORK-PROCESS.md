@@ -264,6 +264,74 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 
 ---
 
+## Phase 6 — V2 Storm/NFZ/Recon/Heavy-Aware Model
+
+### WP-19 — V2 feature schema and initial retrained weights
+- **Depends on:** WP-18
+- **Purpose:** Start v2 by retraining policy weights first (user-confirmed order) with v2 feature/versioning and training configuration; preserve v1 weights.
+- **Tasks:**
+  - Define v2 feature schema/version (`FEATURE_VERSION = 3` or explicit v2 metadata): include storm/surge route exposure expectations, reserve/alternate-pad reachability, NFZ route-progress signals, recon post-scan pickup/payload-fit context, and heavy payload/role information needed by later planner/scheduler work.
+  - Keep runtime weight loader backward-incompatible safely (v1 archived; incompatible weights fall back to heuristic only if explicitly absent/corrupt).
+  - Update training curriculum/domain randomization for storm-over-hub/pad, storm-crossing missions, mid-route NFZ warnings, recon-followed pickups, and mixed/heavy fleet drafts; keep exact official reward alignment and annealed shaping only (no reward for storm avoidance or heavy purchase by itself).
+  - Run initial v2 PPO training on randomized maps; export candidate v2 weights, checkpoint, and metrics; compare determinism/finite metrics and baseline behavior.
+  - Add tests for v2 feature dimensions/version/metadata, training smoke, and weight compatibility.
+- **Deliverables:** updated `rl/features.py`/training config, archived v1 weights, candidate v2 weights/checkpoints/logs, tests.
+- **Acceptance:** v2 weights load and run deterministically with recorded public/validation evaluation, CPU limits respected, training reproducible; v1 remains preserved.
+- **Handoff:** document feature additions, training config, artifacts, and initial results in `PROGRESS.md`; pass schema/weights to WP-20.
+
+### WP-20 — Storm-aware route simulator and motion planner v2
+- **Depends on:** WP-19
+- **Purpose:** Replace storm-as-hard-blocker behavior with exact soft-cost routing and forward NFZ course correction.
+- **Tasks:**
+  - Implement multi-tick route simulation with predicted wind/storm drift/surge expansion, per-tick speed/drain (`0.55x` speed, `2.4x` storm drain), strict battery/crash reserve to a safe pad, and alternate-pad reachability.
+  - Replace `MotionConfig.storm_penalty = 300` and greedy storm-detour rings with mission-aware route selection: storm crossing allowed when feasible and better than detour/alternate pad; storm costs are physical energy/time/freshness penalties, not hard rejection.
+  - Replace greedy one-step NFZ ring selection with forward route planning (e.g., visibility graph/A* / tangent waypoints) + persistent route/progress or hysteresis; mid-route NFZ warnings/activation cause immediate forward tangent detour, never backtracking to pickup/origin. Keep NFZ hard-avoid (zero violations).
+  - Update `MotionPlanner.expand_candidate`/fallbacks so infeasible mid-flight routes choose the best safe reachable pad/continuation instead of panic `IDLE`/charge.
+  - Add route-simulation and planner tests: storm over hub/pad leave→pickup→cross→alternate pad, en-route storm continue/divert depending reserve, expanding surge, NFZ mid-route forward correction, storm+NFZ combination, no crashes.
+- **Deliverables:** updated `rl/forward_model.py`, `rl/motion_planner.py`, tests.
+- **Acceptance:** regression behaviors pass; zero crashes/NFZ violations/invalid actions; route simulation matches engine on short rollouts; runtime CPU limits verified.
+- **Handoff:** document route API/assumptions and test/eval results in `PROGRESS.md`.
+
+### WP-21 — Mission scheduler v2 and recon continuation
+- **Depends on:** WP-20
+- **Purpose:** Plan missions as safe energy chains: storm crossing, recon pickup continuation, payload/heavy assignment, no panic abort.
+- **Tasks:**
+  - Evaluate mission chains `current -> pickup -> deliver -> safe pad` with conservative storm/surge/wind forecast reserves; no-crash constraint dominates; require feasible reserve to a safe online pad (or dock fallback).
+  - Allow charging/pads under storms when operationally possible; choose alternate pad if storm/blackout/outage blocks charging; charge only when no productive mission is feasible or reserve demands it.
+  - Post-recon continuation: after scan, evaluate newly revealed orders at origin hubs with payload fit and conservative energy plan; scout picks/delivers before charging if feasible; delegate heavy/large orders to runner/heavy or plan relay; no automatic pad return.
+  - Payload-aware assignment: heavy handles heavy/batched orders; scouts/runners handle small/fast orders; avoid heavy on low-value long trips; support relays when useful.
+  - Implement task continuation/hysteresis so touching a storm en route does not abort a mission while reserve remains feasible; divert only when projected reserve/crash limit requires.
+  - Add tests: storm-over-pad mission, en-route storm continuation/divert, recon scan→pickup before charge, heavy-order assignment, blackout/alternate pad, payload limits, conservative reserve with surge uncertainty.
+- **Deliverables:** updated `rl/scheduler.py`, candidate/controller integration, tests.
+- **Acceptance:** all targeted tests pass, zero crashes/NFZ/invalid on public+validation, deterministic and CPU limits respected.
+- **Handoff:** document mission-chain API, conservative-reserve assumptions, and metrics in `PROGRESS.md`.
+
+### WP-22 — Adaptive recruiter v2 with heavy soft guarantee
+- **Depends on:** WP-21
+- **Purpose:** Replace the no-HEAVY recruiter prior with an adaptive config-only composition surrogate including heavy drones.
+- **Tasks:**
+  - Remove default `heavy_utility=0` ban; build config-only surrogate estimating payload demand/order-weight prior, batching value, speed/battery/cost, hub/pad layout, and fleet-size/budget constraints.
+  - Enforce soft guarantee: include at least one `HEAVY` when a valid heavy-inclusive draft fits budget/max fleet size, while preserving adaptive composition/hub allocation and strict validation/fallback.
+  - Tune against public + held-out validation + synthetic configs; evaluate heavy-inclusive drafts vs v1 no-heavy across score, safety, determinism, CPU (`select_fleet + __init__ <=5,000 ms`).
+  - Add tests for heavy inclusion on public configs, budget/max-size, determinism, fallback, time budget; include mixed/heavy drafts in policy evaluation/training handoff for WP-23.
+- **Deliverables:** updated `rl/recruiter.py`, tests, evaluation report.
+- **Acceptance:** adaptive recruiter with soft heavy guarantee improves or matches validation composite vs prior v2/v1; public drafts include heavy where feasible; CPU limit verified; zero safety regressions.
+- **Handoff:** document recruiter method/results/artifacts in `PROGRESS.md`.
+
+### WP-23 — V2 alignment retrain, hardening, and final acceptance
+- **Depends on:** WP-22
+- **Purpose:** Align v2 policy weights with final planner/scheduler/recruiter/mask and verify full v2 behavior and safety.
+- **Tasks:**
+  - Retrain/fine-tune v2 weights against final route simulator, scheduler mission chains, candidate masks, and recruiter distribution (including mixed/heavy fleets); export final runtime weights and archive prior artifacts.
+  - Add complete regression suite for v2 findings: storm semantics/crossing, NFZ forward course correction, recon continuation with conservative surge plan, heavy recruitment/usage, no-crash reserves, determinism, runtime no scenario JSON reads/audit.
+  - Run full public + validation evaluation, CPU profiling (`init+draft<=5s`, total decide<=30s, max tick wall<=2s), dependency audit, and compare v1 against v2; record known limitations.
+  - Update `docs/PLAN.md`, `README.md`, `AGENT.md`, `docs/PROGRESS.md` consistent with final v2 behavior and commands.
+- **Deliverables:** final v2 tests/weights/config/evaluation report; updated docs.
+- **Acceptance:** all prior WP acceptance criteria pass; targeted v2 behaviors pass; zero crashes/NFZ violations/invalid actions on public+validation; CPU limits met; `python3 -m py_compile bot.py` passes; deterministic repeated runs verified.
+- **Handoff:** v2 complete; full history and final commands in `docs/PROGRESS.md`.
+
+---
+
 ## WP Summary Table
 
 | WP | Phase | Title | Main Outputs |
@@ -286,3 +354,8 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 | WP-16 | 3 | Tuning & generalization | tuned weights/configs |
 | WP-17 | 4 | Tick-0 fleet recruiter | `rl/recruiter.py`, `select_fleet` |
 | WP-18 | 5 | Hardening & final acceptance | tests + final evaluation |
+| WP-19 | 6 | V2 feature schema & initial retrained weights | v2 features/weights/tests |
+| WP-20 | 6 | Storm-aware route simulator & motion planner v2 | route/planner + tests |
+| WP-21 | 6 | Mission scheduler v2 & recon continuation | scheduler/candidates + tests |
+| WP-22 | 6 | Adaptive recruiter v2 with heavy soft guarantee | recruiter v2 + tests |
+| WP-23 | 6 | V2 alignment retrain, hardening & final acceptance | final v2 weights/tests/eval |

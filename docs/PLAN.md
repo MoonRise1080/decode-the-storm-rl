@@ -85,6 +85,33 @@ Analytic deterministic forward model reconstructed from `config` + `state` (no l
   - PPO actor head outputs masked logits over candidates; critic head outputs state value.
 - **Masked PPO is the primary RL algorithm** (variable candidate sets, long horizon, stable on-policy learning). Masked Double/Dueling DQN is optional for per-drone candidate scoring or as a learned value scorer for search.
 
+### 3.6 V2 Findings and Confirmed Requirements
+
+User-confirmed v2 direction (2026-12-30). **Primary objective: zero crashes.** Safety/reserve constraints dominate opportunistic mission behavior.
+
+- **Storm and storm surge semantics (corrected understanding):**
+  - Storms/surges are **soft time and battery hazards**, not instant crashes. Inside a storm, speed is multiplied by `0.55`; movement segments intersecting storm circles, plus hover/deliver inside a storm, apply the `2.4x` battery-drain multiplier. A drone crashes only when battery drain actually exhausts its battery (strict drain-before-dock rule). Storm surge changes the radius over time and therefore speed/drain exposure; it does not directly crash a drone.
+  - Planning must simulate future storm drift and surge radius expansion with `WorldPredictor` and evaluate per-tick energy/time on a full mission chain. Crossing/hovering in a storm is allowed when the planned route remains battery/reserve-safe; avoid storms only when a detour/alternate pad is safer or crossing violates reserve.
+  - When a storm covers a hub/pad, drones must still evaluate feasible missions (e.g., leave pad, collect nearby package, cross storm, reach another safe pad) instead of stopping/charging indefinitely. Storm contact en route must not trigger an automatic panic return to a pad; continue the mission while reserve remains feasible, otherwise divert to the best reachable safe pad.
+- **NFZ routing (hard constraint):**
+  - NFZs remain hard-avoided with zero violations (warning and active zones both respected).
+  - When an NFZ warning/activation appears mid-route, the drone must course-correct immediately by taking the forward tangent/route around the zone from its current position. It must not backtrack to the pickup point/origin before taking a different path.
+  - Router needs persistent waypoint/route progress, multi-step detour planning (visibility graph / A* / tangent route, not remaining greedy one-step ring selection), and replanning only when hazards/state change; progress direction is preserved.
+- **Recon mission continuation:**
+  - Recon-capable drones have cargo capacity and should not automatically return to a pad after scanning.
+  - After a recon scan reveals hidden orders at their origin hubs, evaluate whether the drone has payload capacity and enough energy (using conservative storm/surge/wind forecast + reserve margin) to load, deliver, and reach a safe pad. If feasible, take the package before considering charge/return. If not feasible, charge/return to a pad or delegate/relay to capable drones.
+  - If revealed orders exceed the scout's payload (e.g., heavy orders >4.0), assign to a runner/heavy or plan a relay instead of idling/charging.
+- **Recruiter v2 (adaptive heavy with soft guarantee):**
+  - Replace the v1 `heavy_utility=0` ban on HEAVY drones with an adaptive config-only surrogate that evaluates payload demand/order-weight mix, batching, battery/speed, and fleet budget.
+  - Soft guarantee: include at least one `HEAVY` whenever a valid heavy-inclusive draft fits budget/max fleet size (public maps included), while remaining adaptive to config features and valid fallback.
+  - Policy training/evaluation must include mixed and heavy-heavy draft compositions so the policy learns to use HEAVY drones efficiently; no scout/runner bias.
+- **V2 development order (confirmed):**
+  1. Retrain v2 feature/policy weights first (**WP-19**).
+  2. Implement storm-aware route simulation and motion planner v2 with NFZ forward routing (**WP-20**).
+  3. Implement mission scheduler v2: storm crossing, recon continuation, no-panic abort, payload/heavy assignment (**WP-21**).
+  4. Implement adaptive recruiter v2 with heavy soft guarantee (**WP-22**).
+  5. Final v2 alignment retrain, integration, hardening, and acceptance (**WP-23**); preserve v1 weights/artifacts and keep runtime stdlib + NumPy + `skyfleet` only.
+
 ## 4. Reward System
 
 Training wrapper uses full scenario data (`W`, hidden orders) **only for reward computation**; policy observations remain online `config` + `state` only.
@@ -162,6 +189,8 @@ Training/scenario generation may read public scenario JSONs for schema/validatio
    - `rl/recruiter.py`; optimize/learn draft policy within 5s init+draft budget.
 6. **Tuning and final integration**
    - Improve weak maps, profile CPU (<=125 ms/tick avg, <=2s/tick wall), verify determinism, integrate runtime weights/modules.
+7. **V2 storm/NFZ/recon/heavy-aware model (WP-19…WP-23)**
+   - Retrain v2 feature/policy weights first, then storm-aware route simulator + NFZ forward planner, mission scheduler with recon continuation, adaptive heavy recruiter, and final v2 alignment retrain/acceptance. See section 3.6 and `docs/WORK-PROCESS.md`.
 
 ## 8. Testing Commands
 
