@@ -6,7 +6,9 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest import mock
 
+from rl import controller as controller_module
 from rl.env import list_public_scenario_paths, load_scenario
 from rl.eval import (
     aggregate_results,
@@ -18,6 +20,9 @@ from rl.eval import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+MISSING_POLICY_PATH = (
+    Path(__file__).resolve().parent / "missing_policy_weights.npz"
+)
 
 
 class DummyController:
@@ -67,7 +72,10 @@ class TestEval(unittest.TestCase):
         scenarios = [
             load_scenario(p) for p in list_public_scenario_paths()
         ]
-        summary = evaluate_scenarios(controller_cls, scenarios)
+        with mock.patch.object(
+            controller_module, "DEFAULT_POLICY_PATH", MISSING_POLICY_PATH
+        ):
+            summary = evaluate_scenarios(controller_cls, scenarios)
         scores = {
             r["scenario_id"]: r["score"] for r in summary["results"]
         }
@@ -95,7 +103,14 @@ class TestEval(unittest.TestCase):
             json_path = Path(tmp) / "summary.json"
             md_path = Path(tmp) / "summary.md"
             buf = StringIO()
-            with redirect_stdout(buf):
+            with (
+                mock.patch.object(
+                    controller_module,
+                    "DEFAULT_POLICY_PATH",
+                    MISSING_POLICY_PATH,
+                ),
+                redirect_stdout(buf),
+            ):
                 code = main(
                     [
                         "--public",

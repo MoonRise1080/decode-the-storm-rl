@@ -377,6 +377,168 @@ def generate_scenario(seed: int) -> dict[str, Any]:
     }
 
 
+def _generate_easy_curriculum_scenario(seed: int) -> dict[str, Any]:
+    rng = random.Random(int(seed) * 10)
+    max_ticks = 32
+    hub = {
+        "id": "H1",
+        "name": "Hub 1",
+        "x": round(rng.uniform(350.0, 650.0), 1),
+        "y": round(rng.uniform(350.0, 650.0), 1),
+        "charge_pads": 2,
+    }
+    budget = rng.choice([190, 210, 230])
+    max_fleet_size = 2
+    default_fleet = [
+        {"drone_class": "SCOUT", "home_hub": "H1"},
+        {"drone_class": "RUNNER", "home_hub": "H1"},
+    ]
+    order_count = rng.randint(4, 7)
+    orders: list[dict[str, Any]] = []
+    for idx in range(order_count):
+        theta = rng.uniform(0.0, 2.0 * math.pi)
+        radius = rng.uniform(55.0, 165.0)
+        ox = max(15.0, min(MAX_MAP_SIZE - 15.0, hub["x"] + math.cos(theta) * radius))
+        oy = max(15.0, min(MAX_MAP_SIZE - 15.0, hub["y"] + math.sin(theta) * radius))
+        deadline = rng.randint(16, 28)
+        priority = rng.choices(
+            ["STANDARD", "URGENT", "CRITICAL"],
+            weights=[0.30, 0.35, 0.35],
+            k=1,
+        )[0]
+        orders.append(
+            {
+                "id": f"O{idx + 1:03d}",
+                "x": round(ox, 1),
+                "y": round(oy, 1),
+                "hub_id": "H1",
+                "origin_hub_id": "H1",
+                "weight": round(rng.uniform(1.0, 5.5), 1),
+                "priority": priority,
+                "spawn_tick": 0,
+                "deadline_tick": deadline,
+                "expire_tick": deadline + rng.randint(8, 14),
+                "base_reward": round(rng.uniform(85.0, 200.0), 1),
+                "perishable": False,
+                "decay_rate": 0.0,
+            }
+        )
+    wind_vx = round(rng.uniform(-2.0, 2.0), 1)
+    wind_vy = round(rng.uniform(-2.0, 2.0), 1)
+    return {
+        "id": f"gen_easy_{seed}",
+        "name": f"Easy Curriculum {seed}",
+        "biome": "valley",
+        "description": "Easy curriculum scenario (single hub, short horizon).",
+        "seed": int(seed),
+        "max_ticks": max_ticks,
+        "fleet_budget": int(budget),
+        "max_fleet_size": max_fleet_size,
+        "default_fleet": default_fleet,
+        "hubs": [hub],
+        "storms": [],
+        "wind_schedule": [{"tick": 0, "vx": wind_vx, "vy": wind_vy}],
+        "no_fly_zones": [],
+        "hub_blackouts": [],
+        "recon_zones": [],
+        "orders": orders,
+        "hidden_orders": [],
+    }
+
+
+def _generate_medium_curriculum_scenario(seed: int) -> dict[str, Any]:
+    rng = random.Random(int(seed) * 10 + 1)
+    max_ticks = 96
+    hubs = _pick_hubs(rng, 2)
+    budget = rng.randint(430, 560)
+    max_fleet_size = 4
+    default_fleet = _make_default_fleet(
+        rng, hubs, budget, max_fleet_size
+    )
+    storms = _make_storms(rng, max_ticks)[:1]
+    order_count = rng.randint(20, 28)
+    hub_ids = [h["id"] for h in hubs]
+    orders: list[dict[str, Any]] = []
+    last_spawn = max(0, max_ticks - 38)
+    for idx in range(order_count):
+        hub = hubs[idx % len(hubs)] if idx < 4 else rng.choice(hubs)
+        if rng.random() < 0.7:
+            theta = rng.uniform(0.0, 2.0 * math.pi)
+            radius = rng.uniform(45.0, 280.0)
+            ox = max(
+                15.0,
+                min(MAX_MAP_SIZE - 15.0, hub["x"] + math.cos(theta) * radius),
+            )
+            oy = max(
+                15.0,
+                min(MAX_MAP_SIZE - 15.0, hub["y"] + math.sin(theta) * radius),
+            )
+        else:
+            ox = _round_grid(rng, 40.0, 960.0)
+            oy = _round_grid(rng, 40.0, 960.0)
+        hub_id = hub["id"] if idx < 4 else rng.choice(hub_ids)
+        spawn = 0 if idx < 4 else rng.randint(0, last_spawn)
+        deadline_span = rng.randint(24, 46)
+        priority = rng.choices(
+            ["STANDARD", "URGENT", "CRITICAL"],
+            weights=[0.32, 0.34, 0.34],
+            k=1,
+        )[0]
+        perishable = rng.random() < 0.25
+        orders.append(
+            {
+                "id": f"O{idx + 1:03d}",
+                "x": round(ox, 1),
+                "y": round(oy, 1),
+                "hub_id": hub_id,
+                "origin_hub_id": hub_id,
+                "weight": round(rng.uniform(1.0, 9.5), 1),
+                "priority": priority,
+                "spawn_tick": spawn,
+                "deadline_tick": spawn + deadline_span,
+                "expire_tick": spawn + deadline_span + rng.randint(20, 32),
+                "base_reward": round(rng.uniform(85.0, 210.0), 1),
+                "perishable": perishable,
+                "decay_rate": (
+                    round(rng.uniform(0.020, 0.028), 3) if perishable else 0.0
+                ),
+            }
+        )
+    orders.sort(key=lambda o: (int(o["spawn_tick"]), o["id"]))
+    for idx, order in enumerate(orders, start=1):
+        order["id"] = f"O{idx:03d}"
+    wind_schedule = _make_wind_schedule(rng, max_ticks)
+    return {
+        "id": f"gen_medium_{seed}",
+        "name": f"Medium Curriculum {seed}",
+        "biome": "coastal_gale",
+        "description": "Medium curriculum scenario (two hubs, moderate horizon).",
+        "seed": int(seed),
+        "max_ticks": max_ticks,
+        "fleet_budget": int(budget),
+        "max_fleet_size": max_fleet_size,
+        "default_fleet": default_fleet,
+        "hubs": hubs,
+        "storms": storms,
+        "wind_schedule": wind_schedule,
+        "no_fly_zones": [],
+        "hub_blackouts": [],
+        "recon_zones": [],
+        "orders": orders,
+        "hidden_orders": [],
+    }
+
+
+def generate_curriculum_scenario(seed: int, level: int) -> dict[str, Any]:
+    """Deterministic curriculum scenario: 0=easy, 1=medium, 2+=full."""
+    lvl = int(level)
+    if lvl <= 0:
+        return _generate_easy_curriculum_scenario(seed)
+    if lvl == 1:
+        return _generate_medium_curriculum_scenario(seed)
+    return generate_scenario(seed)
+
+
 def train_seed(index: int) -> int:
     """Return the deterministic seed for train scenario index (>=0)."""
     if index < 0:

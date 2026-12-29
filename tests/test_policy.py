@@ -5,9 +5,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
+from rl import controller as controller_module
 from rl.candidates import CandidateGenerator, ReservationState, valid_mask
 from rl.controller import SkyFleetController
 from rl.env import TrainingEnv, list_public_scenario_paths, load_scenario
@@ -160,7 +162,7 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(GLOBAL_DIM, len(GLOBAL_FEATURE_NAMES))
         self.assertEqual(DRONE_DIM, len(DRONE_FEATURE_NAMES))
         self.assertEqual(CANDIDATE_DIM, len(CANDIDATE_FEATURE_NAMES))
-        self.assertEqual(FEATURE_VERSION, 1)
+        self.assertEqual(FEATURE_VERSION, 2)
         for path in list_public_scenario_paths():
             scenario = load_scenario(path)
             env = TrainingEnv(scenario)
@@ -410,6 +412,32 @@ class TestFeatures(unittest.TestCase):
             1.0,
         )
 
+    def test_heuristic_score_feature_populated(self) -> None:
+        state = _synthetic_state()
+        drone = state["drones"][0]
+        candidate = Candidate(
+            candidate_id="D01_R:idle:",
+            drone_id="D01_R",
+            kind="idle",
+            action={"type": "IDLE", "drone_id": "D01_R"},
+        )
+        score_idx = _feature_index(
+            CANDIDATE_FEATURE_NAMES, "heuristic_score_sat"
+        )
+        baseline = extract_candidate_features(state, drone, candidate, None)
+        self.assertAlmostEqual(float(baseline[score_idx]), 0.0, places=6)
+        candidate.score = 0.75
+        populated = extract_candidate_features(state, drone, candidate, None)
+        self.assertAlmostEqual(
+            float(populated[score_idx]), float(np.tanh(0.75)), places=6
+        )
+        candidate.score = 50.0
+        saturated = extract_candidate_features(state, drone, candidate, None)
+        self.assertAlmostEqual(float(saturated[score_idx]), 1.0, places=6)
+        candidate.score = -50.0
+        negative = extract_candidate_features(state, drone, candidate, None)
+        self.assertAlmostEqual(float(negative[score_idx]), -1.0, places=6)
+
 
 class TestPolicyMasksAndNetwork(unittest.TestCase):
     def test_masked_softmax_and_argmax(self) -> None:
@@ -597,11 +625,17 @@ class TestPolicyMasksAndNetwork(unittest.TestCase):
 
     def test_public_mid_episode_decisions(self) -> None:
         policy = Policy.random_init(seed=9)
+        missing_policy = (
+            Path(__file__).resolve().parent / "missing_policy_weights.npz"
+        )
         for path in list_public_scenario_paths()[:2]:
             scenario = load_scenario(path)
             env = TrainingEnv(scenario)
             state = env.reset()
-            controller = SkyFleetController(env.init_config)
+            with mock.patch.object(
+                controller_module, "DEFAULT_POLICY_PATH", missing_policy
+            ):
+                controller = SkyFleetController(env.init_config)
             for _ in range(25):
                 actions = controller.decide(state)
                 state, _info = env.step(actions)

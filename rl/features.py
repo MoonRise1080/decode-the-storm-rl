@@ -28,7 +28,7 @@ from .forward_model import freshness_at
 from .types import Candidate, TaskAssignment
 from .utils import clamp, clamp01, find_dock_hub
 
-FEATURE_VERSION = 1
+FEATURE_VERSION = 2
 
 DRONE_CLASSES = ("SCOUT", "RUNNER", "HEAVY")
 PRIORITY_WEIGHTS = {"STANDARD": 1.0, "URGENT": 2.0, "CRITICAL": 4.0}

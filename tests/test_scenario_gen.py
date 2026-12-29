@@ -9,6 +9,7 @@ from rl.env import TrainingEnv
 from rl.scenario_gen import (
     TRAIN_SEED_BASE,
     VALIDATION_SEEDS,
+    generate_curriculum_scenario,
     generate_scenario,
     generate_train_batch,
     generate_validation_scenarios,
@@ -153,6 +154,66 @@ class TestScenarioGen(unittest.TestCase):
             for _ in range(3):
                 _, info = env.step([])
             self.assertGreaterEqual(info.score["stats"]["total_orders"], 145)
+
+    def test_curriculum_scenario_bounds_and_determinism(self) -> None:
+        seed = 42
+        easy_a = generate_curriculum_scenario(seed, 0)
+        easy_b = generate_curriculum_scenario(seed, 0)
+        self.assertEqual(easy_a, easy_b)
+        self.assertEqual(easy_a, generate_curriculum_scenario(seed, -1))
+        self.assertTrue(REQUIRED_KEYS.issubset(easy_a.keys()))
+        self.assertEqual(easy_a["max_ticks"], 32)
+        self.assertEqual(easy_a["max_fleet_size"], 2)
+        self.assertIn(easy_a["fleet_budget"], (190, 210, 230))
+        self.assertEqual(len(easy_a["hubs"]), 1)
+        self.assertEqual(easy_a["hubs"][0]["id"], "H1")
+        self.assertTrue(4 <= len(easy_a["orders"]) <= 7)
+        self.assertEqual(easy_a["hidden_orders"], [])
+        self.assertFalse(any(order["perishable"] for order in easy_a["orders"]))
+        for key in (
+            "storms",
+            "no_fly_zones",
+            "hub_blackouts",
+            "recon_zones",
+        ):
+            self.assertEqual(easy_a[key], [], key)
+
+        medium_a = generate_curriculum_scenario(seed, 1)
+        medium_b = generate_curriculum_scenario(seed, 1)
+        self.assertEqual(medium_a, medium_b)
+        self.assertEqual(medium_a["max_ticks"], 96)
+        self.assertEqual(medium_a["max_fleet_size"], 4)
+        self.assertTrue(430 <= medium_a["fleet_budget"] <= 560)
+        self.assertEqual(len(medium_a["hubs"]), 2)
+        self.assertTrue(20 <= len(medium_a["orders"]) <= 28)
+        self.assertEqual(medium_a["hidden_orders"], [])
+        self.assertLessEqual(len(medium_a["storms"]), 1)
+        for key in ("no_fly_zones", "hub_blackouts", "recon_zones"):
+            self.assertEqual(medium_a[key], [], key)
+
+        full = generate_curriculum_scenario(seed, 2)
+        self.assertEqual(full, generate_scenario(seed))
+        self.assertEqual(generate_curriculum_scenario(seed, 5), full)
+
+        for scenario in (easy_a, medium_a):
+            hub_ids = {h["id"] for h in scenario["hubs"]}
+            _, errors = validate_fleet_draft(
+                scenario["default_fleet"],
+                fleet_budget=scenario["fleet_budget"],
+                max_fleet_size=scenario["max_fleet_size"],
+                known_hub_ids=hub_ids,
+            )
+            self.assertEqual(errors, [])
+            engine = SimulationEngine(copy.deepcopy(scenario), record_replay=False)
+            for _ in range(3):
+                engine.step([])
+            self.assertTrue(
+                all(
+                    order["deadline_tick"] > order["spawn_tick"]
+                    and order["expire_tick"] > order["deadline_tick"]
+                    for order in scenario["orders"]
+                )
+            )
 
 
 if __name__ == "__main__":

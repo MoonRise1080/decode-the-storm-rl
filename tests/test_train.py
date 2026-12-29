@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -26,12 +27,14 @@ try:
         Policy,
         PolicyConfig,
     )
+    from rl.env import TrainingEnv
     from rl.train import (
         RolloutBuffer,
         RolloutCollector,
         TickSample,
         TorchPolicy,
         TrainConfig,
+        curriculum_level,
         evaluate_policy_torch,
         export_checkpoint_to_numpy,
         load_checkpoint,
@@ -385,6 +388,97 @@ class TestRolloutsAndPPO(unittest.TestCase):
         self.assertGreater(stochastic.decisions, 0)
         self.assertEqual(stochastic.score["stats"]["invalid_actions"], 0)
 
+    def test_curriculum_level_schedule(self) -> None:
+        cfg = TrainConfig(
+            curriculum=True,
+            iterations=11,
+            curriculum_easy_end=0.2,
+            curriculum_medium_end=0.5,
+        )
+        self.assertEqual(
+            [curriculum_level(cfg, i) for i in range(11)],
+            [0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2],
+        )
+        disabled = TrainConfig(curriculum=False)
+        self.assertEqual(
+            [curriculum_level(disabled, i) for i in range(3)], [2, 2, 2]
+        )
+        all_easy = TrainConfig(
+            curriculum=True,
+            iterations=5,
+            curriculum_easy_end=1.0,
+            curriculum_medium_end=1.0,
+        )
+        self.assertEqual(
+            [curriculum_level(all_easy, i) for i in range(5)], [0] * 5
+        )
+
+    def test_collector_matches_runtime_wait_power_guard(self) -> None:
+        from rl.controller import SkyFleetController
+
+        scenario = {
+            "id": "wait_power_parity",
+            "name": "Wait Power Parity",
+            "biome": "valley",
+            "seed": 7,
+            "max_ticks": 12,
+            "fleet_budget": 1000,
+            "max_fleet_size": 4,
+            "drones": [
+                {
+                    "drone_class": "RUNNER",
+                    "home_hub": "H1",
+                    "x": 100.0,
+                    "y": 100.0,
+                    "battery": 15.0,
+                }
+            ],
+            "hubs": [
+                {
+                    "id": "H1",
+                    "name": "H1",
+                    "x": 100.0,
+                    "y": 100.0,
+                    "charge_pads": 1,
+                }
+            ],
+            "storms": [],
+            "wind_schedule": [{"tick": 0, "vx": 0.0, "vy": 0.0}],
+            "no_fly_zones": [],
+            "hub_blackouts": [
+                {
+                    "id": "BO-1",
+                    "hub_id": "H1",
+                    "warn_tick": 0,
+                    "start_tick": 0,
+                    "end_tick": 10,
+                }
+            ],
+            "recon_zones": [],
+            "orders": [],
+            "hidden_orders": [],
+        }
+        torch_policy = TorchPolicy(_small_policy_config(), seed=1)
+        with mock.patch.object(
+            SkyFleetController, "select_fleet", return_value=None
+        ):
+            rollout = RolloutCollector(torch_policy).collect_episode(
+                scenario, deterministic=True
+            )
+        self.assertEqual(len(rollout.buffer.ticks[0].decisions), 0)
+        self.assertTrue(rollout.buffer.ticks[-1].done)
+
+        env = TrainingEnv(scenario)
+        obs = env.reset()
+        ctrl = SkyFleetController(env.init_config)
+        ctrl.policy = torch_policy.to_numpy_policy()
+        first_actions = ctrl.decide(obs)
+        self.assertEqual(len(first_actions), 1)
+        self.assertEqual(first_actions[0]["type"], "IDLE")
+        self.assertEqual(first_actions[0].get("debug_label"), "wait_power")
+        _obs, info = env.step(first_actions)
+        self.assertEqual(info.invalid_errors, [])
+
     def test_ppo_update_smoke_finite_loss_and_parameter_change(self) -> None:
         scenario = _tiny_scenario(max_ticks=10)
         policy = TorchPolicy(_small_policy_config(), seed=13)
@@ -485,15 +579,23 @@ class TestRolloutsAndPPO(unittest.TestCase):
                     "ppo_entropy",
                     "train_mean_reward",
                     "train_mean_score",
+                    "train_mean_delivered",
+                    "train_mean_crashes",
+                    "curriculum_level",
                     "eval_final_score",
                     "eval_avg_score",
                     "eval_min_score",
+                    "eval_mean_delivered",
+                    "eval_total_crashes",
                 ):
                     self.assertIn(key, record)
                     self.assertTrue(np.isfinite(record[key]), key)
             self.assertIsNotNone(result.checkpoint_path)
             assert result.checkpoint_path is not None
             self.assertTrue(Path(result.checkpoint_path).is_file())
+            self.assertIsNotNone(result.best_checkpoint_path)
+            assert result.best_checkpoint_path is not None
+            self.assertTrue(Path(result.best_checkpoint_path).is_file())
             self.assertIsNotNone(result.log_path)
             assert result.log_path is not None
             lines = Path(result.log_path).read_text(
@@ -512,9 +614,11 @@ class TestRolloutsAndPPO(unittest.TestCase):
             self.assertEqual(result.last_eval["aggregate"]["scenario_count"], 1)
 
             loaded_torch = load_torch_policy_from_checkpoint(
-                result.checkpoint_path
+                result.best_checkpoint_path
             )
             exported = Policy.load(result.exported_weights_path)
+            _, export_meta = load_weight_dict(result.exported_weights_path)
+            self.assertEqual(export_meta["checkpoint_source"], "best")
             rng = np.random.default_rng(21)
             g = rng.standard_normal(GLOBAL_DIM).astype(np.float32)
             d = rng.standard_normal(DRONE_DIM).astype(np.float32)

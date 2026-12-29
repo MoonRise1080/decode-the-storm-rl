@@ -61,10 +61,12 @@ from .policy import (
 from .rewards import RewardCalculator, RewardConfig, shaping_schedule
 from .scenario_gen import (
     VALIDATION_SEED_COUNT,
+    generate_curriculum_scenario,
     generate_scenario,
     train_seed,
     validation_seed,
 )
+from .utils import find_dock_hub
 
 CHECKPOINT_FORMAT_VERSION = 1
 DEFAULT_LOG_NAME = "metrics.jsonl"
@@ -82,6 +84,9 @@ class TrainConfig:
     train_seed_start: int = 0
     eval_scenarios: int = 0
     eval_every: int = 1
+    curriculum: bool = False
+    curriculum_easy_end: float = 0.3
+    curriculum_medium_end: float = 0.6
 
     gamma: float = 0.997
     gae_lambda: float = 0.95
@@ -106,6 +111,7 @@ class TrainConfig:
     checkpoint_dir: str = "training/checkpoints"
     log_dir: str = "training/logs"
     checkpoint_name: str = "policy.pt"
+    best_checkpoint_name: str = "best_policy.pt"
     export_weights_path: str | None = None
     save_every: int = 1
 
@@ -130,6 +136,17 @@ class TrainConfig:
             raise ValueError("eval_scenarios must be >= 0")
         if int(self.eval_every) < 1:
             raise ValueError("eval_every must be >= 1")
+        if not (0.0 <= float(self.curriculum_easy_end) <= 1.0):
+            raise ValueError("curriculum_easy_end must be in [0, 1]")
+        if not (
+            float(self.curriculum_easy_end)
+            <= float(self.curriculum_medium_end)
+            <= 1.0
+        ):
+            raise ValueError(
+                "curriculum_medium_end must be in "
+                "[curriculum_easy_end, 1]"
+            )
         self.policy_config()  # Validate network config early.
 
     def policy_config(self) -> PolicyConfig:
@@ -153,6 +170,23 @@ def validation_scenario_seeds(count: int) -> list[int]:
     """Deterministic held-out validation seeds (clamped to available suite)."""
     limit = max(0, min(int(count), VALIDATION_SEED_COUNT))
     return [validation_seed(index) for index in range(limit)]
+
+
+def curriculum_level(config: TrainConfig, iteration: int) -> int:
+    """Return curriculum stage: 0=easy, 1=medium, 2=full (or 2 if disabled)."""
+    if not config.curriculum:
+        return 2
+    if float(config.curriculum_easy_end) >= 1.0:
+        return 0
+    if int(config.iterations) > 1:
+        progress = float(iteration) / float(config.iterations - 1)
+    else:
+        progress = 0.0
+    if progress < float(config.curriculum_easy_end):
+        return 0
+    if progress < float(config.curriculum_medium_end):
+        return 1
+    return 2
 
 
 def linear_schedule(progress: float, initial: float, final: float) -> float:
@@ -478,6 +512,7 @@ class TrainResult:
     log_path: str | None
     exported_weights_path: str | None
     numpy_policy: Policy | None
+    best_checkpoint_path: str | None = None
     last_eval: dict[str, Any] | None = None
 
 
@@ -669,16 +704,57 @@ class RolloutCollector:
                     )
                     continue
                 mask = valid_mask(candidates, reservations, obs)
-                if not any(mask):
+                valid_candidates = [
+                    c for c, ok in zip(candidates, mask) if ok
+                ]
+                if not valid_candidates:
                     actions.append(
                         {"type": "IDLE", "drone_id": did, "debug_label": "idle"}
                     )
                     continue
+                # Mirror runtime `SkyFleetController.decide`: docked drones
+                # waiting for power at an outage hub hold position until power
+                # returns or a pad frees instead of selecting another action.
+                matching = (
+                    [
+                        c
+                        for c in valid_candidates
+                        if controller.scheduler._candidate_matches_task(c, task)
+                    ]
+                    if task is not None
+                    else []
+                )
+                if (
+                    not matching
+                    and task is not None
+                    and task.kind == "charge"
+                ):
+                    docked = find_dock_hub(
+                        float(drone["x"]),
+                        float(drone["y"]),
+                        obs.get("hubs", []),
+                    )
+                    if docked is not None and task.hub_id == docked["id"]:
+                        actions.append(
+                            {
+                                "type": "IDLE",
+                                "drone_id": did,
+                                "debug_label": "wait_power",
+                            }
+                        )
+                        continue
                 drone_features = extract_drone_features(obs, drone)
+                for candidate in candidates:
+                    candidate.score = float(
+                        controller.heuristic_candidate_score(candidate, obs)
+                    )
+                policy_mask = controller.policy_candidate_mask(
+                    obs, drone, candidates, mask, task=task
+                )
                 candidate_features = extract_candidate_matrix(
                     obs, drone, candidates, task
                 )
-                mask_np = coerce_mask(mask, len(candidates))
+                mask_np = coerce_mask(policy_mask, len(candidates))
                 mask_tensor = torch.as_tensor(
                     mask_np, dtype=torch.bool, device=device
                 )
@@ -1113,6 +1189,8 @@ def train(
 
     history: list[dict[str, Any]] = []
     last_checkpoint: Path | None = None
+    best_checkpoint: Path | None = None
+    best_eval_score: float | None = None
     last_eval: dict[str, Any] | None = None
 
     with open(log_path, "w", encoding="utf-8") as log_handle:
@@ -1130,13 +1208,21 @@ def train(
                 cfg.entropy_coef_initial,
                 cfg.entropy_coef_final,
             )
+            level = 2
             if scenarios is not None:
                 iter_scenarios = [dict(s) for s in scenarios]
             else:
-                iter_scenarios = [
-                    generate_scenario(seed)
-                    for seed in train_scenario_seeds(cfg, iteration)
-                ]
+                level = curriculum_level(cfg, iteration)
+                seeds = train_scenario_seeds(cfg, iteration)
+                if level == 2:
+                    iter_scenarios = [
+                        generate_scenario(seed) for seed in seeds
+                    ]
+                else:
+                    iter_scenarios = [
+                        generate_curriculum_scenario(seed, level)
+                        for seed in seeds
+                    ]
 
             buffer = RolloutBuffer()
             rollout_stats: list[EpisodeRollout] = []
@@ -1167,9 +1253,20 @@ def train(
             mean_score = sum(
                 float(r.score.get("total_score", 0.0)) for r in rollout_stats
             ) / episode_count
+            mean_delivered = sum(
+                float(
+                    r.score.get("stats", {}).get("delivered_orders", 0)
+                )
+                for r in rollout_stats
+            ) / episode_count
+            mean_crashes = sum(
+                float(r.score.get("stats", {}).get("crashed_drones", 0))
+                for r in rollout_stats
+            ) / episode_count
             record: dict[str, Any] = {
                 "iteration": int(iteration),
                 "progress": float(progress),
+                "curriculum_level": int(level),
                 "shaping_weight": float(shaping_weight),
                 "entropy_coef": float(entropy_coef),
                 "train_scenarios": int(len(iter_scenarios)),
@@ -1179,12 +1276,15 @@ def train(
                 "train_mean_core_reward": float(mean_core),
                 "train_mean_shaping_reward": float(mean_shaping),
                 "train_mean_score": float(mean_score),
+                "train_mean_delivered": float(mean_delivered),
+                "train_mean_crashes": float(mean_crashes),
                 **{
                     f"ppo_{key}": float(value)
                     for key, value in ppo_metrics.items()
                 },
             }
 
+            is_new_best = False
             if (
                 eval_pool
                 and int(cfg.eval_every) > 0
@@ -1202,14 +1302,59 @@ def train(
                 )
                 last_eval = eval_summary
                 agg = eval_summary["aggregate"]
+                eval_final = float(agg["final_score"])
+                if best_eval_score is None or eval_final > best_eval_score + 1e-12:
+                    best_eval_score = eval_final
+                    is_new_best = True
+                eval_results = eval_summary.get("results", [])
+                eval_mean_delivered = (
+                    sum(
+                        float(
+                            result.get("stats", {}).get(
+                                "delivered_orders", 0
+                            )
+                        )
+                        for result in eval_results
+                    )
+                    / max(1, len(eval_results))
+                )
+                eval_total_crashes = int(
+                    sum(
+                        int(
+                            result.get("stats", {}).get(
+                                "crashed_drones", 0
+                            )
+                        )
+                        for result in eval_results
+                    )
+                )
                 record.update(
                     {
                         "eval_scenario_count": int(agg["scenario_count"]),
                         "eval_avg_score": float(agg["avg_score"]),
                         "eval_min_score": float(agg["min_score"]),
-                        "eval_final_score": float(agg["final_score"]),
+                        "eval_final_score": eval_final,
+                        "eval_best_score": float(best_eval_score),
+                        "eval_is_new_best": bool(is_new_best),
+                        "eval_mean_delivered": float(eval_mean_delivered),
+                        "eval_total_crashes": int(eval_total_crashes),
                     }
                 )
+
+            if is_new_best:
+                best_checkpoint = save_checkpoint(
+                    checkpoint_dir / cfg.best_checkpoint_name,
+                    net,
+                    optimizer,
+                    iteration=iteration,
+                    train_config=cfg,
+                    extra={
+                        "metrics": record,
+                        "best_eval_score": float(best_eval_score or 0.0),
+                        "is_best": True,
+                    },
+                )
+                record["best_checkpoint_saved"] = True
 
             if (
                 (iteration + 1) % int(cfg.save_every) == 0
@@ -1233,12 +1378,17 @@ def train(
     exported_path: Path | None = None
     numpy_policy: Policy | None = None
     if cfg.export_weights_path:
-        if last_checkpoint is None:
+        export_source = best_checkpoint or last_checkpoint
+        if export_source is None:
             raise RuntimeError("No checkpoint was saved; cannot export weights.")
         numpy_policy = export_checkpoint_to_numpy(
-            last_checkpoint,
+            export_source,
             cfg.export_weights_path,
-            extra_metadata={"checkpoint_iteration": int(cfg.iterations - 1)},
+            extra_metadata={
+                "checkpoint_source": (
+                    "best" if best_checkpoint is not None else "last"
+                )
+            },
         )
         exported_path = Path(cfg.export_weights_path)
 
@@ -1249,6 +1399,9 @@ def train(
         log_path=str(log_path),
         exported_weights_path=str(exported_path) if exported_path else None,
         numpy_policy=numpy_policy,
+        best_checkpoint_path=(
+            str(best_checkpoint) if best_checkpoint is not None else None
+        ),
         last_eval=last_eval,
     )
 
@@ -1325,6 +1478,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-seed-start", type=int, default=0)
     parser.add_argument("--eval-scenarios", type=int, default=0)
     parser.add_argument("--eval-every", type=int, default=1)
+    parser.add_argument(
+        "--curriculum",
+        action="store_true",
+        help="Use easy -> medium -> full generated scenario curriculum.",
+    )
+    parser.add_argument("--curriculum-easy-end", type=float, default=0.3)
+    parser.add_argument("--curriculum-medium-end", type=float, default=0.6)
     parser.add_argument("--gamma", type=float, default=0.997)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--clip-eps", type=float, default=0.2)
@@ -1350,6 +1510,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint-dir", default="training/checkpoints")
     parser.add_argument("--log-dir", default="training/logs")
     parser.add_argument("--checkpoint-name", default="policy.pt")
+    parser.add_argument("--best-checkpoint-name", default="best_policy.pt")
     parser.add_argument("--save-every", type=int, default=1)
     parser.add_argument(
         "--export-weights",
@@ -1374,6 +1535,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_seed_start=args.train_seed_start,
         eval_scenarios=args.eval_scenarios,
         eval_every=args.eval_every,
+        curriculum=args.curriculum,
+        curriculum_easy_end=args.curriculum_easy_end,
+        curriculum_medium_end=args.curriculum_medium_end,
         gamma=args.gamma,
         gae_lambda=args.gae_lambda,
         clip_eps=args.clip_eps,
@@ -1395,6 +1559,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_dir=args.checkpoint_dir,
         log_dir=args.log_dir,
         checkpoint_name=args.checkpoint_name,
+        best_checkpoint_name=args.best_checkpoint_name,
         export_weights_path=args.export_weights,
         save_every=args.save_every,
     )
@@ -1418,6 +1583,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "entropy={ppo_entropy:.4f}".format(**record)
         )
     print(f"checkpoint: {result.checkpoint_path}")
+    if result.best_checkpoint_path:
+        print(f"best checkpoint: {result.best_checkpoint_path}")
     print(f"metrics log: {result.log_path}")
     if result.exported_weights_path:
         print(f"exported weights: {result.exported_weights_path}")
@@ -1447,6 +1614,7 @@ __all__ = [
     "RolloutCollector",
     "train_scenario_seeds",
     "validation_scenario_seeds",
+    "curriculum_level",
     "linear_schedule",
     "collect_episode",
     "save_checkpoint",
