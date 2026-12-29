@@ -25,8 +25,8 @@ Build a controller (`SkyFleetController`) that **maximizes the official scenario
 
 Full planning documents:
 
-- [`docs/PLAN.md`](docs/PLAN.md) — confirmed architecture, reward design, constraints, milestones.
-- [`docs/WORK-PROCESS.md`](docs/WORK-PROCESS.md) — sequential work processes (WP-01 to WP-18).
+- [`docs/PLAN.md`](docs/PLAN.md) — confirmed architecture, reward design, constraints, milestones, and V2 findings/requirements.
+- [`docs/WORK-PROCESS.md`](docs/WORK-PROCESS.md) — sequential work processes (WP-01…WP-18 v1 complete; WP-19…WP-23 V2 planned).
 - [`docs/PROGRESS.md`](docs/PROGRESS.md) — running log of completed WPs, decisions, and test results.
 - [`AGENT.md`](AGENT.md) — agent rules, file map, and testing commands (gitignored).
 
@@ -44,11 +44,42 @@ Full planning documents:
   - `delivery_value` 450, `ontime_sla` 250, `energy_efficiency` 175, `fleet_safety` 125, `early_bonus` +60.
 - Multi-map aggregate: `0.70 * Average + 0.30 * Worst`.
 
+## Results — Heuristic Baseline and V1 Final
+
+Scores use the official scenario scale (`1000` base + up to `+60` early bonus), aggregated with `0.70 * Average + 0.30 * Worst`.
+
+### Public maps
+
+| Scenario | Heuristic baseline (WP-12) | V1 final (WP-17/WP-18) |
+|---|---:|---:|
+| `pub_01_valley_ops` | 314.85 | 493.68 |
+| `pub_02_gale_corridor` | 349.57 | 489.29 |
+| `pub_03_cold_chain_surge` | 400.12 | 520.13 |
+| `pub_04_frontier_relay` | 354.45 | 398.69 |
+| **Final (`0.70*Avg + 0.30*Min`)** | **342.78** | **452.42** |
+| **Average / Minimum** | 354.75 / 314.85 | 475.45 / 398.69 |
+| Crashes / NFZ / Invalid | 0 / 0 / 0 | 0 / 0 / 0 |
+
+### Held-out validation-16 (generated seeds)
+
+| Metric | Heuristic baseline (WP-12) | V1 final (WP-17/WP-18) |
+|---|---:|---:|
+| **Final (`0.70*Avg + 0.30*Min`)** | **265.51** | **316.57** |
+| Average | 284.53 | 334.83 |
+| Minimum | 221.12 | 273.96 |
+| Crashes | 3 (3 seeds) | 0 |
+| NFZ violations | 0 | 0 |
+| Invalid actions | 0 | 0 |
+
+- **Heuristic baseline:** deterministic rule-based controller with no runtime policy weights.
+- **V1 final:** run4 policy weights (`rl/weights/policy.npz`, `feature_version=2`, checkpoint iteration 9) + config-only fleet recruiter; runtime limits, determinism, and dependency audit pass on both public and validation suites.
+- **V1 validation scores:** `[315.13, 350.44, 339.54, 353.36, 292.82, 389.62, 367.86, 342.24, 367.87, 309.07, 412.18, 309.74, 273.96, 336.66, 299.19, 297.63]`.
+
 ## Project Structure
 
 | Path | Description |
 | :--- | :--- |
-| `bot.py` | Controller entry point defining `SkyFleetController` (`select_fleet`, `__init__`, `decide`), wired to the heuristic runtime pipeline in `rl/controller.py` with a minimal safe fallback. |
+| `bot.py` | Controller entry point defining `SkyFleetController` (`select_fleet`, `__init__`, `decide`), wired to the scheduler/planner + NumPy policy runtime pipeline in `rl/controller.py` with a minimal safe fallback. |
 | `run.py` | Local CLI: run scenarios, evaluate all public maps, save replays, launch Viewer v2, and run legacy validation checks. |
 | `skyfleet/` | Deterministic simulation engine (`engine.py`), helpers (`helpers.py`), scorer (`scoring.py`), action validator (`validator.py`), and security/sandbox utilities (`security.py`). |
 | `scenarios/` | Four public scenario JSONs: `pub_01_valley_ops`, `pub_02_gale_corridor`, `pub_03_cold_chain_surge`, `pub_04_frontier_relay`. |
@@ -101,6 +132,8 @@ venv/bin/python -m unittest discover -s tests -p "test_*.py"
 # Project evaluation CLI
 venv/bin/python -m rl.eval --public
 venv/bin/python -m rl.eval --validation --validation-limit 4
+venv/bin/python -m rl.eval --public --strict-runtime --determinism
+venv/bin/python -m rl.eval --validation --strict-runtime --determinism
 
 # Masked PPO training CLI (--smoke uses a tiny synthetic scenario)
 venv/bin/python -m rl.train --smoke
