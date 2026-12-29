@@ -54,8 +54,9 @@ Full planning documents:
 | `scenarios/` | Four public scenario JSONs: `pub_01_valley_ops`, `pub_02_gale_corridor`, `pub_03_cold_chain_surge`, `pub_04_frontier_relay`. |
 | `viewer/` | Offline Viewer v2 replay console and sprite assets. |
 | `docs/` | Planning documents, progress log, and original game references (`API_REFERENCE.md`, `RULES_AND_SCORING.md`, `DEBUGGING_AND_TOOLING.md`). |
-| `rl/` | RL/planning package: implemented forward model, training env wrapper, scenario generator, reward module, evaluation harness, candidate generator/masking, motion planner, task scheduler, runtime heuristic controller, deterministic feature encoder (`features.py`), NumPy policy/value network (`policy.py`), and runtime weight format utilities (`weights/`); planned PPO training and recruiter. |
-| `tests/` | Implemented `unittest` tests covering utilities, forward model, env, scenario generator, rewards, evaluation, candidates, motion planner, scheduler, controller, and policy/weights. |
+| `rl/` | RL/planning package: implemented forward model, training env wrapper, scenario generator, reward module, evaluation harness, candidate generator/masking, motion planner, task scheduler, runtime heuristic controller, deterministic feature encoder (`features.py`), NumPy policy/value network (`policy.py`), PyTorch masked PPO training pipeline (`train.py`), and runtime weight format utilities (`weights/`); planned recruiter. |
+| `training/` | Training artifacts: checkpoints under `training/checkpoints/` (e.g., `policy.pt`) and JSONL metrics under `training/logs/` (`metrics.jsonl`), created by `rl.train`. |
+| `tests/` | Implemented `unittest` tests covering utilities, forward model, env, scenario generator, rewards, evaluation, candidates, motion planner, scheduler, controller, policy/weights, and PPO training. |
 | `Decode_the_Storm_Final_Round_Guide.pdf` | Original event guide PDF. |
 
 ## Setup
@@ -101,8 +102,9 @@ venv/bin/python -m unittest discover -s tests -p "test_*.py"
 venv/bin/python -m rl.eval --public
 venv/bin/python -m rl.eval --validation --validation-limit 4
 
-# Planned training CLI (once implemented in later WPs)
-venv/bin/python -m rl.train
+# Masked PPO training CLI (--smoke uses a tiny synthetic scenario)
+venv/bin/python -m rl.train --smoke
+venv/bin/python -m rl.train --help
 ```
 
 Note: `run.py --all` executes the controller unsandboxed, while `run.py --check` applies the original event sandbox and import whitelist. Since only CPU limits matter for this project, `--check` is optional once the controller imports local `rl/` modules or uses NumPy weight loading.

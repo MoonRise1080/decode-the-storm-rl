@@ -180,7 +180,8 @@ python3 run.py --scenario pub_01_valley_ops --save-replay viewer/v1.json
 # Optional legacy sandbox/timing/determinism checks (not required if runtime uses local rl imports)
 python3 run.py --check --all
 
-# Project-specific evaluation/training (to be added)
+# Project-specific evaluation/training
 venv/bin/python -m rl.eval --public
-venv/bin/python -m rl.train  # planned until WP-14
+venv/bin/python -m rl.train --smoke  # masked PPO training pipeline smoke run
+venv/bin/python -m rl.train --help
 ```

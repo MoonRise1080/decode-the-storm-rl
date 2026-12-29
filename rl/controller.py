@@ -240,43 +240,9 @@ class SkyFleetController:
                     c.candidate_id,
                 ),
             )
-            action = self.planner.expand_candidate(
-                best, state, self.predictor, reservations=reservations
+            action = self.expand_and_validate_candidate(
+                best, drone, state, reservations
             )
-            action = self._validated_action(action, state, did)
-            # Final safety: if the expanded MOVE would be infeasible, fall back.
-            if action.get("type") == "MOVE":
-                tick_now = int(state.get("tick", 0))
-                pred = self.predictor.predict_move(
-                    drone,
-                    float(action["x"]),
-                    float(action["y"]),
-                    tick=tick_now,
-                )
-                active_nfzs_now = self.predictor.active_nfzs_at(tick_now)
-                start_in_nfz = any(
-                    distance(
-                        float(drone["x"]),
-                        float(drone["y"]),
-                        float(z["x"]),
-                        float(z["y"]),
-                    )
-                    <= float(z["radius"])
-                    for z in active_nfzs_now
-                )
-                ends_in_nfz = any(
-                    distance(
-                        float(pred["x"]),
-                        float(pred["y"]),
-                        float(z["x"]),
-                        float(z["y"]),
-                    )
-                    <= float(z["radius"])
-                    for z in active_nfzs_now
-                )
-                nfz_bad = pred["nfz_hit"] and not (start_in_nfz and not ends_in_nfz)
-                if pred["crashed"] or nfz_bad:
-                    action = make_idle_action(did, "fallback")
             actions.append(action)
             if action.get("type") != "IDLE":
                 commit_candidate(best, reservations, state)
@@ -284,6 +250,54 @@ class SkyFleetController:
         self._last_tasks = task_by_drone
         self._last_actions = actions
         return actions
+
+    def expand_and_validate_candidate(
+        self,
+        candidate: Candidate,
+        drone: dict[str, Any],
+        state: dict[str, Any],
+        reservations: ReservationState | None = None,
+    ) -> dict[str, Any]:
+        """Expand a candidate to one action and apply runtime safety guards."""
+        did = drone["id"]
+        action = self.planner.expand_candidate(
+            candidate, state, self.predictor, reservations=reservations
+        )
+        action = self._validated_action(action, state, did)
+        # Final safety: if the expanded MOVE would be infeasible, fall back.
+        if action.get("type") == "MOVE":
+            tick_now = int(state.get("tick", 0))
+            pred = self.predictor.predict_move(
+                drone,
+                float(action["x"]),
+                float(action["y"]),
+                tick=tick_now,
+            )
+            active_nfzs_now = self.predictor.active_nfzs_at(tick_now)
+            start_in_nfz = any(
+                distance(
+                    float(drone["x"]),
+                    float(drone["y"]),
+                    float(z["x"]),
+                    float(z["y"]),
+                )
+                <= float(z["radius"])
+                for z in active_nfzs_now
+            )
+            ends_in_nfz = any(
+                distance(
+                    float(pred["x"]),
+                    float(pred["y"]),
+                    float(z["x"]),
+                    float(z["y"]),
+                )
+                <= float(z["radius"])
+                for z in active_nfzs_now
+            )
+            nfz_bad = pred["nfz_hit"] and not (start_in_nfz and not ends_in_nfz)
+            if pred["crashed"] or nfz_bad:
+                action = make_idle_action(did, "fallback")
+        return action
 
 
 __all__ = ["SkyFleetController"]

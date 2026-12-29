@@ -113,8 +113,11 @@ def _expected_shapes(config: PolicyConfig) -> dict[str, tuple[int, ...]]:
     }
 
 
-def _build_metadata(config: PolicyConfig) -> dict[str, Any]:
-    return {
+def build_policy_metadata(
+    config: PolicyConfig, extra: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Build versioned compatibility metadata for exported policy weights."""
+    meta: dict[str, Any] = {
         "format_version": POLICY_FORMAT_VERSION,
         "arch": POLICY_ARCH,
         "feature_version": FEATURE_VERSION,
@@ -126,6 +129,15 @@ def _build_metadata(config: PolicyConfig) -> dict[str, Any]:
         "value_hidden": int(config.value_hidden),
         "activation": config.activation,
     }
+    if extra:
+        for key, value in extra.items():
+            if key not in meta:
+                meta[key] = value
+    return meta
+
+
+def _build_metadata(config: PolicyConfig) -> dict[str, Any]:
+    return build_policy_metadata(config)
 
 
 def _config_from_metadata(metadata: dict[str, Any]) -> PolicyConfig:
@@ -269,12 +281,7 @@ class Policy:
 
     def metadata(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return compatibility metadata (optional extra keys appended)."""
-        meta = _build_metadata(self.config)
-        if extra:
-            for key, value in extra.items():
-                if key not in meta:
-                    meta[key] = value
-        return meta
+        return build_policy_metadata(self.config, extra)
 
     def to_weight_dict(self) -> dict[str, np.ndarray]:
         """Return a copy of all weight arrays."""
@@ -496,6 +503,7 @@ __all__ = [
     "WEIGHT_KEYS",
     "PolicyConfig",
     "Policy",
+    "build_policy_metadata",
     "masked_softmax",
     "masked_argmax",
     "POLICY_ARCH",
