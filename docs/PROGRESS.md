@@ -223,3 +223,32 @@
   - `python3 -m py_compile bot.py rl/candidates.py rl/motion_planner.py rl/scheduler.py rl/controller.py` passes.
 - **Handoff:** Heuristic baseline is stable and deterministic; next Phase 3 WP-13 feature encoding and NumPy policy net. Keep public score baselines recorded when tuning RL/planner changes.
 - **Next:** Phase 3, WP-13 feature encoding and NumPy policy/value network.
+
+## WP-13 — Feature encoding and NumPy policy/value network
+- **Status:** DONE
+- **Date:** 2026-12-30
+- **Files created:** `rl/features.py`, `rl/policy.py`, `rl/weights/__init__.py`, `tests/test_policy.py`.
+- **Files modified:** `rl/scheduler.py` (`TaskScheduler._candidate_matches_task` delegates to `rl.features.candidate_matches_task`), `README.md`, `AGENT.md`, `docs/PROGRESS.md`.
+- **Implemented API (features):**
+  - `FEATURE_VERSION = 1`; fixed dims `GLOBAL_DIM = 55`, `DRONE_DIM = 39`, `CANDIDATE_DIM = 61`; exact ordered layout in `GLOBAL_FEATURE_NAMES`, `DRONE_FEATURE_NAMES`, `CANDIDATE_FEATURE_NAMES`.
+  - `extract_global_features(state)`, `extract_drone_features(state, drone)`, `extract_candidate_features(state, drone, candidate, task=None)`, `extract_candidate_matrix(...)`, `extract_decision_features(state, drone, candidates, mask=None, task=None) -> DecisionFeatures(global_features, drone_features, candidate_features, mask)`, `coerce_mask`, `candidate_matches_task`.
+  - Global groups: progress/time, wind + forecast, storm surge/radius/area/clearance, NFZ counts/status/clearance, hub blackout/pads/waiting orders, fleet battery/payload/positions/classes, visible order counts/urgency/freshness/pending value, recon zones. Drone groups: position, battery/payload/cargo, class/specs, status flags, nearest hub/recon/storm/NFZ clearances, docked-hub power/pads/waiting orders. Candidate groups: 9 kind one-hot + 6 action-type one-hot, target direction/distance, estimated value/ETA, metadata flags/values (drain, predicted battery, freshness, hazards, power applicability, scan/sensor, cargo, heuristic score) plus 17 optional task-context features (task present/match, task kind one-hot, order/hub/point flags, priority/eta/sequence). Task block is all zeros when `task=None`.
+  - Normalization uses `map_size`/diagonal, `max_ticks`, fixed count norms (fleet 14, hubs 4, orders 200, wind 20, etc.) and bounded/saturating ratios; float32 output; deterministic; scale-invariant across 0.5x/2x synthetic geometry (tested).
+- **Implemented API (policy/weights):**
+  - `PolicyConfig(global_hidden=64, trunk_hidden=64, value_hidden=32, activation="tanh")` (`"relu"` also supported).
+  - Architecture `POLICY_ARCH = "global_encoder_candidate_trunk_v1"`: global encoder `g = act(global @ global_w + global_b)`; shared candidate trunk over `[g, drone_features, candidate_features]` with two hidden layers (`trunk_w1/b1`, `trunk_w2/b2`); actor head (`actor_w` (T,1), `actor_b`) -> one logit per candidate; value head (`value_w1/b1`, `value_w2/b2`) over global embedding -> scalar. Weights stored `(in_features, out_features)` with forward `x @ W + b` (~20,482 params default config); keys in `WEIGHT_KEYS`.
+  - `Policy`: `random_init(config=None, seed=0)` deterministic Xavier-uniform, `encode_global`, `candidate_logits_from_embedding`, `candidate_logits`, `value`, `value_from_embedding`, `forward`, `forward_decision`, `select_candidate`, `select_from_decision`, `metadata`, `to_weight_dict`, `save`, `export_python`, `from_weight_dict`, `load` (auto `.npz`/`.py`).
+  - `masked_softmax(logits, mask)` (masked entries exactly 0; sums to 1 over valid; all-masked/empty handled), `masked_argmax` (excludes masked; deterministic lowest-index tie-break). `select_candidate` deterministic by default; stochastic requires explicit `rng`/int seed.
+  - `rl/weights`: `POLICY_FORMAT_VERSION=1`, `POLICY_ARCH`, `normalize_weight_dict`, `validate_metadata`, `save_weight_dict`, `load_weight_dict` (`np.load(..., allow_pickle=False)`), `export_python_module`, `load_python_module`. `.npz` holds `metadata_json` (format_version, arch, feature_version, dims, hidden sizes, activation, optional extra metadata) + float32 finite arrays; optional generated `.py` defines `POLICY_METADATA` and `WEIGHTS`; no pickle. Incompatible format/arch/feature version/dims/shapes raise `ValueError`.
+- **Decisions:**
+  - User-confirmed: canonical `.npz` (`rl/weights/policy.npz`) + optional `.py` exporter; global encoder + shared candidate trunk + value head on global embedding; candidate features include optional scheduler task context.
+  - Feature/architecture metadata is versioned so WP-14 PyTorch can mirror exact shapes/key mapping and export back.
+  - Runtime modules use only stdlib + NumPy + `skyfleet` helpers; no torch import.
+- **Validation:**
+  - `venv/bin/python -m unittest tests.test_policy -v` -> 11 tests OK.
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> 77 tests OK.
+  - `python3 -m py_compile bot.py rl/features.py rl/policy.py rl/weights/__init__.py rl/scheduler.py tests/test_policy.py` passes.
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism` -> baseline unchanged: Final 342.78 (Avg 354.75, Min 314.85; pub_01 314.85, pub_02 349.57, pub_03 400.12, pub_04 354.45); runtime limits OK; deterministic OK; runtime audit PASS.
+  - Microbenchmark: default `Policy.forward_decision` (14 candidates) avg CPU 0.0171 ms; estimated 14-drone tick 0.239 ms (well under 125 ms/tick).
+- **Handoff:** WP-14 PyTorch training net should mirror `PolicyConfig` hidden sizes and `WEIGHT_KEYS` orientations (stored `(in,out)` matches `x @ W + b`; PyTorch `Linear.weight` is its transpose). Use `DecisionFeatures`, feature extractor, and `Policy.metadata()` compatibility fields; export best checkpoint via `Policy.save("rl/weights/policy.npz")` (or `export_python`) and keep runtime inference NumPy-only.
+- **Next:** Phase 3, WP-14 PyTorch PPO training pipeline.
