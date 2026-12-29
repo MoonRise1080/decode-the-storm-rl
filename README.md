@@ -56,7 +56,7 @@ Full planning documents:
 | `docs/` | Planning documents, progress log, and original game references (`API_REFERENCE.md`, `RULES_AND_SCORING.md`, `DEBUGGING_AND_TOOLING.md`). |
 | `rl/` | RL/planning package: implemented forward model, training env wrapper, scenario generator (with easy/medium curriculum scenarios), reward module, evaluation harness, candidate generator/masking, motion planner, task scheduler, config-only tick-0 fleet recruiter (`recruiter.py`), runtime controller (loads `rl/weights/policy.npz` when present with battery-safe top-K masked policy selection and rule-based fallback), deterministic feature encoder (`features.py`, `FEATURE_VERSION=2`), NumPy policy/value network (`policy.py`), PyTorch masked PPO training pipeline (`train.py`, curriculum + best-checkpoint export), and runtime weight format utilities (`weights/`). |
 | `training/` | Training artifacts: final checkpoints `training/checkpoints/{policy.pt,best_policy.pt}` and `training/logs/metrics.jsonl`, plus preserved WP-16 experiment checkpoints/logs under `training/checkpoints/wp16_run{3,4}/` and `training/logs/wp16_run{3,4}/`. Runtime weights `rl/weights/policy.npz` are exported from the WP-16 run4 best checkpoint. |
-| `tests/` | Implemented `unittest` tests covering utilities, forward model, env, scenario generator, rewards, evaluation, candidates, motion planner, scheduler, controller, policy/weights, and PPO training. |
+| `tests/` | Implemented `unittest` tests covering utilities, forward model, env, scenario generator, rewards, evaluation, candidates, motion planner, scheduler, controller, policy/weights, PPO training, recruiter, and edge-case hardening. |
 | `Decode_the_Storm_Final_Round_Guide.pdf` | Original event guide PDF. |
 
 ## Setup

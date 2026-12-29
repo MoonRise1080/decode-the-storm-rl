@@ -466,3 +466,37 @@
   - No learned artifact file added; prior is embedded deterministic constants/table in `rl/recruiter.py`.
 - **Handoff:** WP-18 hardening/final acceptance should verify edge cases, full runtime limits/timings, determinism, runtime dependency audit/no scenario JSON reads, and record final public (452.42) / validation (316.57) results. Recruiter defaults are in `RecruiterConfig`; keep `select_fleet` stateless and `feature_version=2` compatibility.
 - **Next:** Phase 5, WP-18 hardening, edge cases, and final acceptance.
+
+## WP-18 — Hardening, edge cases, and final acceptance
+- **Status:** DONE
+- **Date:** 2026-12-30
+- **Files created:** `tests/test_edge_cases.py`.
+- **Files modified:** `README.md`, `AGENT.md`, `docs/PROGRESS.md`.
+- **Edge-case tests added (`tests/test_edge_cases.py`, 11 tests):**
+  - Recon zone/hidden order: hidden order starts `HIDDEN`, controller scans active zone (`recon_scanned=1`, `recon_total=1`), unlocks and delivers it (`DELIVERED`).
+  - Relay: low-battery loaded drone docked with stronger helper produces `UNLOAD`; same-tick engine `UNLOAD` by earlier drone -> `LOAD` by later drone succeeds with zero invalid actions and transfers cargo.
+  - Blackout: low-battery drone near hub in `OUTAGE` diverts to online hub, recharges (25 -> 85 battery), avoids crash/invalid actions.
+  - Pad shortage: two low-battery drones at a 1-pad hub never emit more than 1 `CHARGE` request at that hub in a tick; both charge over time with zero invalid actions.
+  - Perishables: perishable critical order delivered with `0.35 <= freshness < 1.0` (decay applied, delivered tick 2 freshness 0.92).
+  - Storm surge: warning/`SURGE` ticks observed (10..40), controller delivers with zero crash/NFZ/invalid.
+  - NFZ warning: `WARNING` state observed, controller detours and delivers with zero NFZ violations/crashes/invalid actions.
+  - No-order degenerate episode: 20 ticks, empty orders, valid `list` actions (`IDLE`/`CHARGE` only), score 0, zero safety events.
+  - Late-expiring order: far order past deadline/expire ends `EXPIRED`, zero deliveries, score 0, zero safety events.
+  - Determinism: repeated runs on synthetic NFZ edge scenario produce byte-identical action sequences, scores, and stats with runtime weights loaded.
+  - Runtime no scenario-JSON I/O: dependency audit passes and includes `rl/recruiter.py`; with `builtins.open`, `pathlib.Path.open/read_text`, `json.load/loads` patched to fail, `select_fleet` + `decide` still run successfully after weight load.
+- **Final verification commands and results (run from repository root):**
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> **109 tests OK** (~6.85 s).
+  - `python3 -m py_compile bot.py rl/controller.py rl/recruiter.py rl/policy.py rl/features.py rl/train.py tests/test_edge_cases.py` -> passes (`python3 -m py_compile bot.py` passes).
+  - `python3 run.py --all --no-snapshots`:
+    - pub_01 493.68, pub_02 489.29, pub_03 520.13, pub_04 398.69; zero crashes/NFZ/invalid; CPU 676-852 ms; Final **452.42** (Avg 475.45, Min 398.69).
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism`:
+    - Final **452.42** (Avg 475.45, Min 398.69); init CPU 1.34-2.96 ms, total decide CPU 684-844 ms/scenario, max tick wall 4.57 ms; runtime limits OK, deterministic OK, runtime audit PASS.
+  - `venv/bin/python -m rl.eval --validation --strict-runtime --determinism`:
+    - Scores: [315.13, 350.44, 339.54, 353.36, 292.82, 389.62, 367.86, 342.24, 367.87, 309.07, 412.18, 309.74, 273.96, 336.66, 299.19, 297.63]; deliveries [45, 51, 45, 42, 42, 50, 40, 41, 41, 27, 48, 39, 28, 36, 37, 43].
+    - Final **316.57** (Avg 334.83, Min 273.96); all Safety 125.0, zero crashes/NFZ/invalid; init CPU 1.11-2.92 ms, total decide CPU 619-899 ms/scenario, max tick wall 9.58 ms; runtime limits OK, deterministic OK, runtime audit PASS.
+- **Final decisions / packaging:**
+  - Final runtime weights remain `rl/weights/policy.npz` (WP-16 run4 best, `format_version=1`, `feature_version=2`, `checkpoint_iteration=9`), with final checkpoints `training/checkpoints/{policy.pt,best_policy.pt}` and logs `training/logs/metrics.jsonl`; recruiter defaults are in `rl/recruiter.py::RecruiterConfig`.
+  - Runtime controller closure (`bot.py` + `rl/` runtime modules) uses only stdlib + NumPy + harness `skyfleet`; no torch/training imports, no scenario JSON reads; training/eval/generator modules remain separate.
+  - All prior WP acceptance criteria remain satisfied: heuristic and policy test baselines pass, policy beats heuristic WP-12 baseline (public 342.78 -> 452.42; validation 265.51 -> 316.57), recruiter improves validation over WP-16 (300.35 -> 316.57) with public unchanged, zero safety events on all public + fixed validation maps, CPU limits comfortably met, deterministic runs verified.
+  - Known limitations documented in WP-17: recruiter prior tuned for run4 policy (heuristic-only fallback validation 245.96; public heuristic 342.78 unchanged); non-validation extra seed suite (500000..500015) had policy-side 1 crash / 10 NFZ events; weaker validation maps remain gen_900012/gen_900004/gen_900015 (~274-293) but all above prior worst-map baseline. Future work could add more PPO training/worst-map oversampling or a learned recruiter prior, but no blocking issues remain.
+- **Handoff:** Project complete. Full history, commands, score tables, and known limitations are recorded in `docs/PROGRESS.md`.
