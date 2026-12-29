@@ -55,7 +55,7 @@ Full planning documents:
 | `viewer/` | Offline Viewer v2 replay console and sprite assets. |
 | `docs/` | Planning documents, progress log, and original game references (`API_REFERENCE.md`, `RULES_AND_SCORING.md`, `DEBUGGING_AND_TOOLING.md`). |
 | `rl/` | RL implementation package: implemented forward model, training env wrapper, scenario generator, reward module, evaluation harness; planned scheduler, motion planner, candidate generator, policy, training, recruiter. |
-| `tests/` | Planned unit/regression tests (`unittest`). |
+| `tests/` | Implemented `unittest` tests covering utilities, forward model, env, scenario generator, rewards, and evaluation. |
 | `Decode_the_Storm_Final_Round_Guide.pdf` | Original event guide PDF. |
 
 ## Setup
@@ -94,11 +94,14 @@ python3 run.py --scenario pub_01_valley_ops --save-replay viewer/v1.json
 # Optional legacy checks (AST sandbox, draft, timing, determinism)
 python3 run.py --check --all
 
-# Unit tests (once rl/ and tests/ are implemented)
+# Unit tests (Python 3.12 venv)
 venv/bin/python -m unittest discover -s tests -p "test_*.py"
 
-# Planned project evaluation/training CLIs
-venv/bin/python -m rl.eval
+# Project evaluation CLI
+venv/bin/python -m rl.eval --public
+venv/bin/python -m rl.eval --validation --validation-limit 4
+
+# Planned training CLI (once implemented in later WPs)
 venv/bin/python -m rl.train
 ```
 

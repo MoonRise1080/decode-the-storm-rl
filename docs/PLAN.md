@@ -181,6 +181,6 @@ python3 run.py --scenario pub_01_valley_ops --save-replay viewer/v1.json
 python3 run.py --check --all
 
 # Project-specific evaluation/training (to be added)
-python3 -m rl.eval
-python3 -m rl.train
+venv/bin/python -m rl.eval --public
+venv/bin/python -m rl.train  # planned until WP-14
 ```
