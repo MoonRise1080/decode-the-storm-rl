@@ -44,6 +44,7 @@ from .features import (
 from .forward_model import WorldPredictor
 from .motion_planner import MotionConfig, MotionPlanner
 from .policy import Policy
+from .recruiter import recruit_fleet
 from .scheduler import SchedulerConfig, TaskScheduler
 from .types import Candidate, TaskAssignment
 from .utils import (
@@ -97,64 +98,8 @@ class SkyFleetController:
 
     # ------------------------------------------------------------------ fleet draft
     def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
-        """Choose a balanced fleet within budget and assign home hubs round-robin."""
-        hubs = config.get("hubs", [])
-        if not hubs:
-            return None
-        hub_ids = [h["id"] for h in hubs]
-        budget = int(config.get("fleet_budget", 1000))
-        max_size = int(config.get("max_fleet_size", 14))
-        specs = config.get("drone_specs", DRONE_SPECS)
-        costs = {
-            "SCOUT": int(specs["SCOUT"]["cost"]),
-            "RUNNER": int(specs["RUNNER"]["cost"]),
-            "HEAVY": int(specs["HEAVY"]["cost"]),
-        }
-        # Enumerate small composition space; score balances speed/payload/battery.
-        best_choice: tuple[float, int, int, int, int] | None = None
-        for s in range(0, max_size + 1):
-            for r in range(0, max_size - s + 1):
-                for h in range(0, max_size - s - r + 1):
-                    count = s + r + h
-                    if count < 1 or count > max_size:
-                        continue
-                    cost = s * costs["SCOUT"] + r * costs["RUNNER"] + h * costs["HEAVY"]
-                    if cost > budget:
-                        continue
-                    utility = 1.0 * s + 1.35 * r + 1.8 * h
-                    # Prefer utility, then more drones, then lower cost, then
-                    # deterministic class counts.
-                    key = (
-                        round(utility, 6),
-                        count,
-                        -cost,
-                        s,
-                        r,
-                        h,
-                    )
-                    if best_choice is None or key > best_choice:
-                        best_choice = key
-                        best_counts = (s, r, h)
-        if best_choice is None:
-            return None
-        s_cnt, r_cnt, h_cnt = best_counts
-        classes: list[str] = []
-        remaining = {"SCOUT": s_cnt, "RUNNER": r_cnt, "HEAVY": h_cnt}
-        pattern = ["SCOUT", "RUNNER", "HEAVY"]
-        while sum(remaining.values()) > 0:
-            for cls in pattern:
-                if remaining[cls] > 0:
-                    classes.append(cls)
-                    remaining[cls] -= 1
-        draft: list[dict[str, str]] = []
-        for idx, cls in enumerate(classes):
-            draft.append(
-                {
-                    "drone_class": cls,
-                    "home_hub": hub_ids[idx % len(hub_ids)],
-                }
-            )
-        return draft
+        """Choose a config-only fleet draft via the stateless WP-17 recruiter."""
+        return recruit_fleet(config)
 
     # ------------------------------------------------------------------ heuristic scoring
     @staticmethod
