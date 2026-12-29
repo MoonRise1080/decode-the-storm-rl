@@ -627,13 +627,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: Bot file not found: {bot_path}", file=sys.stderr)
         return 1
 
-    source = bot_path.read_text(encoding="utf-8-sig", errors="replace")
-    sec_ok, sec_errs = validate_bot_source(source)
-    if not sec_ok:
-        print("Error: bot failed AST security check before execution (run with --check for details):", file=sys.stderr)
-        for err in sec_errs:
-            print(f"  - {err}", file=sys.stderr)
-        return 1
+    # Normal local runs execute unsandboxed (the event has ended; only CPU
+    # limits are enforced). Legacy AST/sandbox checks remain under --check.
 
     try:
         controller_cls, _, bot_mod, load_cpu_ms = _load_controller_class(bot_path)

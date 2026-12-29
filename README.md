@@ -48,13 +48,13 @@ Full planning documents:
 
 | Path | Description |
 | :--- | :--- |
-| `bot.py` | Controller entry point defining `SkyFleetController` (`select_fleet`, `__init__`, `decide`). Currently the starter greedy baseline; will be wired to the RL/runtime `rl/` modules. |
+| `bot.py` | Controller entry point defining `SkyFleetController` (`select_fleet`, `__init__`, `decide`), wired to the heuristic runtime pipeline in `rl/controller.py` with a minimal safe fallback. |
 | `run.py` | Local CLI: run scenarios, evaluate all public maps, save replays, launch Viewer v2, and run legacy validation checks. |
 | `skyfleet/` | Deterministic simulation engine (`engine.py`), helpers (`helpers.py`), scorer (`scoring.py`), action validator (`validator.py`), and security/sandbox utilities (`security.py`). |
 | `scenarios/` | Four public scenario JSONs: `pub_01_valley_ops`, `pub_02_gale_corridor`, `pub_03_cold_chain_surge`, `pub_04_frontier_relay`. |
 | `viewer/` | Offline Viewer v2 replay console and sprite assets. |
 | `docs/` | Planning documents, progress log, and original game references (`API_REFERENCE.md`, `RULES_AND_SCORING.md`, `DEBUGGING_AND_TOOLING.md`). |
-| `rl/` | RL implementation package: implemented forward model, training env wrapper, scenario generator, reward module, evaluation harness; planned scheduler, motion planner, candidate generator, policy, training, recruiter. |
+| `rl/` | RL/planning package: implemented forward model, training env wrapper, scenario generator, reward module, evaluation harness, candidate generator/masking, motion planner, task scheduler, and runtime heuristic controller; planned feature encoder, policy/PPO training, and recruiter. |
 | `tests/` | Implemented `unittest` tests covering utilities, forward model, env, scenario generator, rewards, and evaluation. |
 | `Decode_the_Storm_Final_Round_Guide.pdf` | Original event guide PDF. |
 
