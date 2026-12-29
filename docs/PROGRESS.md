@@ -57,3 +57,71 @@
   - Smoke-checked `WorldPredictor` over all four public scenarios; `python3 -m py_compile bot.py` passes.
 - **Handoff:** Motion planner and candidates should use `WorldPredictor` / action predictors for feasibility and hazard checks; remember forecast limits and hold-radius surge assumption. Predictor uses state history for warning start tick, so call `update(state)` every tick.
 - **Next:** WP-04 training environment wrapper (`rl/env.py`).
+
+## WP-04 — Training environment wrapper
+- **Status:** DONE
+- **Date:** 2026-12-29
+- **Files created:** `rl/env.py`, `tests/test_env.py`.
+- **Implemented API:**
+  - `load_scenario(path)`, `list_public_scenario_paths()`, `compute_total_possible_weighted(scenario)`.
+  - `TrainingEnv(scenario=None, scenario_path=None, record_replay=False)` with `reset(seed=None, fleet_draft=None) -> observation`, `step(raw_actions) -> (observation, StepInfo)`, `observation`, `tick`, `max_ticks`, `done`, `init_config`, `validate_actions(raw) -> (valid, errors)`, `filter_valid_actions(raw)`, `visible_order_ids()`, `orders_snapshot()`, `total_possible_weighted`.
+  - `StepInfo` includes `tick`, `observations`, `events`, categorized events (`deliveries`, `crashes`, `nfz_violations`, `unload_events`, `recon_events`, `blackout_events`), `invalid_errors`, `invalid_actions_delta`, `battery_used_delta`, `useful_work_delta`, enriched `delivered_orders`, `missed_deadline_orders`, `order_status_counts`, `score_before`, `score`, `score_delta`, `done`, `truncated`, `episode_reset`.
+  - `BatchEnv(scenarios, record_replay=False, auto_reset=False)` with `reset(seeds=None)`, `reset_index(index, seed)`, `step(actions_batch)`; auto-reset resets done envs before next step and marks `info.episode_reset=True`.
+- **Decisions:**
+  - Training env uses `SimulationEngine` directly and may access internal `_all_orders` for training-only snapshots/missed-deadline detection; never used by runtime controller.
+  - `reset(seed=...)` overrides scenario seed in a deep copy; fleet draft validated via `validate_fleet_draft`.
+  - Env is training-only and may read JSONs; runtime controller still must not import/use it for scenario reading.
+- **Tests:** `venv/bin/python -m unittest tests.test_env -v` -> 5 tests OK (reset determinism, step matches direct engine, invalid action deltas, enriched delivery/reward info, batch env + hidden-order snapshot).
+- **Handoff:** Rewards/eval/training should use `TrainingEnv` + `StepInfo`; `missed_deadline_orders` added for deadline-miss shaping. Scenario sources: public JSONs under `scenarios/`.
+- **Next:** WP-05 randomized scenario generator.
+
+## WP-05 — Randomized scenario generator
+- **Status:** DONE
+- **Date:** 2026-12-29
+- **Files created:** `rl/scenario_gen.py`, `tests/test_scenario_gen.py`.
+- **Implemented API:** `generate_scenario(seed)`, `train_seed(index)`, `validation_seed(index)`, `generate_train_batch(count, start_index=0)`, `generate_validation_scenarios()`; constants `TRAIN_SEED_BASE=100000`, `VALIDATION_SEED_BASE=900000`, `VALIDATION_SEED_COUNT=16`, `VALIDATION_SEEDS=(900000..900015)`.
+- **Distribution parameters:**
+  - 240 ticks; biomes from public set; 3–4 hubs with pad shortages (1–3 pads); budget 820–1180; max fleet size 10/12/14; default fleet valid within budget.
+  - 1–2 storms (60% chance surge, 10-tick warning); wind schedules start at tick 0 with 40–75 tick changes; 0–2 NFZs (15-tick warning); 0–2 blackouts on distinct hubs (15-tick warning); 0–2 recon zones (radius 75–125, 4–10 hidden orders each).
+  - Total orders 145–205 including hidden; weights mixture (heavy 20–42%, medium 40%, light remainder; heavy up to 14.5); priorities from profiles matching public distributions; perishable rate 18–50%; deadline span 18–62, expire extra 18–36; hidden `rel_deadline` 28–45 / extra 20–35.
+  - Deterministic per seed; schema/engine compatibility verified by tests.
+- **Tests:** `venv/bin/python -m unittest tests.test_scenario_gen -v` -> 4 tests OK (schema/validity/engine run, determinism + variety, fixed seeds/batches, generated scenarios run in `TrainingEnv`).
+- **Handoff:** Use `generate_validation_scenarios()` / `VALIDATION_SEEDS` as fixed held-out suite; train seeds via `generate_train_batch`; never read generated scenarios in runtime controller.
+- **Next:** WP-06 reward decomposition and shaping.
+
+## WP-06 — Reward decomposition and shaping
+- **Status:** DONE
+- **Date:** 2026-12-29
+- **Files created:** `rl/rewards.py`, `tests/test_rewards.py`; updated `rl/env.py` (`StepInfo.missed_deadline_orders` populated each tick).
+- **Implemented API:**
+  - `RewardConfig` (fields `shaping_weight=0.0`, `normalize=1000.0`, `gamma=0.997`, `opportunity_potential_weight`, `progress_potential_weight`, `recon_potential_weight`, `readiness_potential_weight`, `deadline_miss_weight`, `battery_drain_weight`; `with_shaping_weight(weight)`).
+  - `RewardBreakdown` (`total`, `core`, `shaping`, `components`, `per_drone`, `global_reward`, `done`).
+  - `delivery_core_rewards(order_record, total_weighted, normalize)`, `potential_value(obs, total_weighted, config)`.
+  - `RewardCalculator(total_possible_weighted, config=None, initial_observation=None)` with `reset(...)` and `compute(StepInfo)`.
+  - `shaping_schedule(progress, initial=0.1, final=0.0)` linear anneal helper.
+- **Decisions:**
+  - Core event delivery reward decomposes official delivery/SLA/early formulas normalized by `/1000`: on-time `(450+250)*p*b*f/W`, early `60*p*b*f*slack/W` for CRITICAL/URGENT, late `450*0.5*p*b*f/W`.
+  - Safety event penalties immediate: crash `-25/1000`, NFZ `-6.25/1000`, invalid action `-0.5/1000`; terminal adds safety base `+125/1000` if any deliveries, then terminal reconciliation forces cumulative **core** reward to exactly equal official `total_score/1000`.
+  - Efficiency is terminal official `energy_efficiency/1000`; reconciliation fixes rounding/no-delivery safety zeroing.
+  - Shaping (all multiplied by `shaping_weight`, zero when disabled): potential-based (opportunity/progress/recon/readiness), deadline-miss shaping, battery-drain shaping; `per_drone` attributes delivery/crash/NFZ event rewards to event `drone_id`; global/terminal terms in `global_reward`.
+  - No direct reward for UNLOAD/recon/charge/idle.
+- **Tests:** `venv/bin/python -m unittest tests.test_rewards -v` -> 6 tests OK (formula components, exact alignment delivery, invalid/safety alignment, no-delivery crash alignment, late delivery, shaping disabled/enabled + schedule).
+- **Handoff:** training should call `RewardCalculator.compute(info)` per tick and reset with `(env.total_possible_weighted, initial_observation=obs)` on episode start; anneal `cfg.shaping_weight` with `shaping_schedule`.
+- **Next:** WP-07 evaluation/profiling harness.
+
+## WP-07 — Evaluation and profiling harness
+- **Status:** DONE
+- **Date:** 2026-12-29
+- **Files created:** `rl/eval.py`, `tests/test_eval.py`.
+- **Implemented API / CLI:**
+  - `load_controller(path_or_module:Class)`, `evaluate_scenario(controller_cls, scenario, check_determinism=False)`, `evaluate_scenarios(...)`, `aggregate_results(results)`, `format_markdown_summary(summary)`, `audit_runtime_dependencies(controller_path)`, `main(argv)`.
+  - CLI flags: `--bot`, `--public`, `--validation`, `--validation-limit`, `--scenario`, `--determinism`, `--json`, `--markdown`, `--strict-runtime`, `--quiet`.
+  - Reports per-scenario score/components/stats/crashes/NFZ/invalid/CPU/init CPU/wall max, aggregate `0.70*Avg + 0.30*Min`, runtime-limit checks, optional determinism check, runtime dependency audit recursively scanning controller + local `rl` imports.
+- **Validation:**
+  - `venv/bin/python -m rl.eval --public` reproduces baseline `run.py --all` exactly: pub_01 200.95, pub_02 176.90, pub_03 215.88, pub_04 100.22; aggregate Final 151.51 (Avg 173.49, Min 100.22); runtime limits OK; runtime audit PASS.
+  - `venv/bin/python -m rl.eval --validation --validation-limit 4` runs generated validation scenarios successfully.
+  - `venv/bin/python -m unittest tests.test_eval -v` -> 5 tests OK.
+  - Full suite `venv/bin/python -m unittest discover -s tests -p "test_*.py" -v` -> 37 tests OK.
+  - `python3 -m py_compile bot.py rl/env.py rl/scenario_gen.py rl/rewards.py rl/eval.py` passes.
+- **Handoff:** Use `rl.eval` for future WP score/CPU comparisons; JSON/Markdown summary paths supported; `--strict-runtime` available for dependency gating.
+- **Next:** Phase 2, WP-08 candidate generation and action masking.
