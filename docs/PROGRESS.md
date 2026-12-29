@@ -432,3 +432,87 @@
   - Remaining weaker validation scenarios are gen_900004 (266.03), gen_900012 (266.22), gen_900005 (267.78), gen_900015 (269.40), still above heuristic worst-map minimum; no crashes/NFZ/invalid remain in public or validation runs.
 - **Handoff:** WP-17 recruiter should build on current `SkyFleetController`/run4 weights (public Final 452.42, validation Final 300.35) and replace/improve `select_fleet` within the `select_fleet + __init__ <= 5,000 ms` CPU budget; runtime weights/feature version must stay compatible (`feature_version=2`, NumPy-only inference).
 - **Next:** Phase 4, WP-17 tick-0 fleet recruiter.
+
+## WP-17 — Tick-0 fleet recruiter
+- **Status:** DONE
+- **Date:** 2026-12-30
+- **Files created:** `rl/recruiter.py`, `tests/test_recruiter.py`.
+- **Files modified:** `rl/controller.py` (`select_fleet` delegates to stateless `rl.recruiter.recruit_fleet`), `README.md`, `AGENT.md`, `docs/PROGRESS.md`.
+- **Implemented API (`rl/recruiter.py`, runtime stdlib + harness `skyfleet` only):**
+  - `RecruiterConfig` (frozen): `scout_utility=1.0`, `runner_utility=1.35`, `heavy_utility=0.0`, `hub_base_weight=1.0`, `hub_pad_weight=0.5`, `composition_limit=8`; `class_utility(drone_class)`.
+  - `FleetRecruiter(config=None)`: `enumerate_compositions(config)` (feasible `(SCOUT, RUNNER, HEAVY)` counts under budget/max size, best-first by surrogate key, zero-utility classes pruned), `select_composition(config)`, `hub_weights(config)`, `hub_allocations(config, count)` (deterministic pad-weighted largest-remainder allocation + equal round-robin), `hub_allocation_score(config, sequence)`, `class_sequence(counts)`, `build_draft(config, counts, homes)`, `safe_fallback_draft(config)`, `recruit(config)`.
+  - Module-level `DEFAULT_RECRUITER_CONFIG`, `DEFAULT_RECRUITER`, `recruit_fleet(config, recruiter_config=None)`; `SkyFleetController.select_fleet(config)` calls `recruit_fleet(config)` (stateless, config only, no scenario JSON reads).
+- **Method / decisions:**
+  - Composition surrogate weight key `(round(utility,6), count, -cost, s, r, h)` with costs from `config["drone_specs"]`; `HEAVY` disabled by default as a learned prior from randomized-map experiments (`heavy_utility=0.0` prunes any composition with HEAVY), which improved the trained run4 policy on validation maps where the old heuristic spent leftover budget on HEAVY drones. `RecruiterConfig` remains configurable to re-enable HEAVY.
+  - Hub allocation uses config-only charge-pad attractiveness `weight = 1.0 + 0.5 * charge_pads` with deterministic largest-remainder counts (ties by hub ID), then round-robin sequence over config hub order; full draft candidates are ranked with composition key + hub-allocation fit score and validated via `skyfleet.validator.validate_fleet_draft`. Fallback is a single cheapest valid drone at the first hub (`SCOUT` when affordable), else `None`.
+  - Runtime cost: <=680 composition loops/allocations, no simulator rollouts, no training imports; dependency audit includes `rl/recruiter.py` and passes.
+- **Experiments / selection (development, using fixed run4 weights unless noted):**
+  - Old heuristic `select_fleet` + run4 policy: public Final 452.42 (Avg 475.45, Min 398.69); validation Final 300.35 (Avg 315.06, Min 266.03).
+  - Randomized-map prior tuning: heavy utilities >0 degraded validation/public; no-HEAVY compositions with pad-weighted hubs improved validation from 300.35 to 316.57. Extra robustness check on 16 additional held-out generated seeds (500000..500015, not official validation): Final 299.38 (Avg 317.69, Min 256.65) vs old fleet 293.41 (Avg 311.20, Min 251.89).
+- **Final runtime evaluation (recruiter integrated, `rl/weights/policy.npz` run4 best):**
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism`:
+    - pub_01_valley_ops 493.68, pub_02_gale_corridor 489.29, pub_03_cold_chain_surge 520.13, pub_04_frontier_relay 398.69; public draft unchanged vs old select_fleet.
+    - Aggregate: **Final 452.42 (Avg 475.45, Min 398.69)**; zero crashes/NFZ/invalid; runtime limits OK, deterministic OK, dependency audit PASS.
+  - `venv/bin/python -m rl.eval --validation --strict-runtime --determinism`:
+    - Scores: [315.13, 350.44, 339.54, 353.36, 292.82, 389.62, 367.86, 342.24, 367.87, 309.07, 412.18, 309.74, 273.96, 336.66, 299.19, 297.63]; deliveries [45, 51, 45, 42, 42, 50, 40, 41, 41, 27, 48, 39, 28, 36, 37, 43]; all Safety 125.0, 0 crashes/NFZ/invalid.
+    - Aggregate: **Final 316.57 (Avg 334.83, Min 273.96)** vs old-fleet run4 300.35 (+16.22 Final) and heuristic baseline 265.51; worst map improved 266.03 -> 273.96.
+  - CPU: `__init__ + select_fleet` measured 0.594-0.707 ms on validation (0.653-4.341 ms on public, first-call import outlier) vs 5,000 ms limit; total decide CPU public 667-847 ms, validation 616-925 ms; max tick wall public 8.376 ms, validation 9.020 ms; limits/determinism/audit all pass.
+- **Tests:**
+  - `venv/bin/python -m unittest tests.test_recruiter -v` -> 6 tests OK (valid/deterministic drafts on public+synthetic configs, composition/pad-hub surrogate math, HEAVY prior toggles, fallback/invalid configs, controller stateless delegation, init+select_fleet CPU budget).
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> **98 tests OK** (~6.6 s).
+  - `python3 -m py_compile bot.py rl/recruiter.py rl/controller.py tests/test_recruiter.py` passes.
+- **Known notes / weaknesses:**
+  - Recruiter prior is tuned for the trained run4 policy/config distribution; with runtime weights disabled, the heuristic fallback validation score changes from 265.51 to 245.96 (public heuristic baseline stays 342.78/draft unchanged), while the shipped controller loads run4 weights and improves to 316.57. Extra non-validation seed suite had 1 crash and 10 NFZ violations, same policy-side behavior outside official validation; official validation/public zero safety events.
+  - No learned artifact file added; prior is embedded deterministic constants/table in `rl/recruiter.py`.
+- **Handoff:** WP-18 hardening/final acceptance should verify edge cases, full runtime limits/timings, determinism, runtime dependency audit/no scenario JSON reads, and record final public (452.42) / validation (316.57) results. Recruiter defaults are in `RecruiterConfig`; keep `select_fleet` stateless and `feature_version=2` compatibility.
+- **Next:** Phase 5, WP-18 hardening, edge cases, and final acceptance.
+
+## WP-18 — Hardening, edge cases, and final acceptance
+- **Status:** DONE
+- **Date:** 2026-12-30
+- **Files created:** `tests/test_edge_cases.py`.
+- **Files modified:** `README.md`, `AGENT.md`, `docs/PROGRESS.md`.
+- **Edge-case tests added (`tests/test_edge_cases.py`, 11 tests):**
+  - Recon zone/hidden order: hidden order starts `HIDDEN`, controller scans active zone (`recon_scanned=1`, `recon_total=1`), unlocks and delivers it (`DELIVERED`).
+  - Relay: low-battery loaded drone docked with stronger helper produces `UNLOAD`; same-tick engine `UNLOAD` by earlier drone -> `LOAD` by later drone succeeds with zero invalid actions and transfers cargo.
+  - Blackout: low-battery drone near hub in `OUTAGE` diverts to online hub, recharges (25 -> 85 battery), avoids crash/invalid actions.
+  - Pad shortage: two low-battery drones at a 1-pad hub never emit more than 1 `CHARGE` request at that hub in a tick; both charge over time with zero invalid actions.
+  - Perishables: perishable critical order delivered with `0.35 <= freshness < 1.0` (decay applied, delivered tick 2 freshness 0.92).
+  - Storm surge: warning/`SURGE` ticks observed (10..40), controller delivers with zero crash/NFZ/invalid.
+  - NFZ warning: `WARNING` state observed, controller detours and delivers with zero NFZ violations/crashes/invalid actions.
+  - No-order degenerate episode: 20 ticks, empty orders, valid `list` actions (`IDLE`/`CHARGE` only), score 0, zero safety events.
+  - Late-expiring order: far order past deadline/expire ends `EXPIRED`, zero deliveries, score 0, zero safety events.
+  - Determinism: repeated runs on synthetic NFZ edge scenario produce byte-identical action sequences, scores, and stats with runtime weights loaded.
+  - Runtime no scenario-JSON I/O: dependency audit passes and includes `rl/recruiter.py`; with `builtins.open`, `pathlib.Path.open/read_text`, `json.load/loads` patched to fail, `select_fleet` + `decide` still run successfully after weight load.
+- **Final verification commands and results (run from repository root):**
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> **109 tests OK** (~6.85 s).
+  - `python3 -m py_compile bot.py rl/controller.py rl/recruiter.py rl/policy.py rl/features.py rl/train.py tests/test_edge_cases.py` -> passes (`python3 -m py_compile bot.py` passes).
+  - `python3 run.py --all --no-snapshots`:
+    - pub_01 493.68, pub_02 489.29, pub_03 520.13, pub_04 398.69; zero crashes/NFZ/invalid; CPU 676-852 ms; Final **452.42** (Avg 475.45, Min 398.69).
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism`:
+    - Final **452.42** (Avg 475.45, Min 398.69); init CPU 1.34-2.96 ms, total decide CPU 684-844 ms/scenario, max tick wall 4.57 ms; runtime limits OK, deterministic OK, runtime audit PASS.
+  - `venv/bin/python -m rl.eval --validation --strict-runtime --determinism`:
+    - Scores: [315.13, 350.44, 339.54, 353.36, 292.82, 389.62, 367.86, 342.24, 367.87, 309.07, 412.18, 309.74, 273.96, 336.66, 299.19, 297.63]; deliveries [45, 51, 45, 42, 42, 50, 40, 41, 41, 27, 48, 39, 28, 36, 37, 43].
+    - Final **316.57** (Avg 334.83, Min 273.96); all Safety 125.0, zero crashes/NFZ/invalid; init CPU 1.11-2.92 ms, total decide CPU 619-899 ms/scenario, max tick wall 9.58 ms; runtime limits OK, deterministic OK, runtime audit PASS.
+- **Final decisions / packaging:**
+  - Final runtime weights remain `rl/weights/policy.npz` (WP-16 run4 best, `format_version=1`, `feature_version=2`, `checkpoint_iteration=9`), with final checkpoints `training/checkpoints/{policy.pt,best_policy.pt}` and logs `training/logs/metrics.jsonl`; recruiter defaults are in `rl/recruiter.py::RecruiterConfig`.
+  - Runtime controller closure (`bot.py` + `rl/` runtime modules) uses only stdlib + NumPy + harness `skyfleet`; no torch/training imports, no scenario JSON reads; training/eval/generator modules remain separate.
+  - All prior WP acceptance criteria remain satisfied: heuristic and policy test baselines pass, policy beats heuristic WP-12 baseline (public 342.78 -> 452.42; validation 265.51 -> 316.57), recruiter improves validation over WP-16 (300.35 -> 316.57) with public unchanged, zero safety events on all public + fixed validation maps, CPU limits comfortably met, deterministic runs verified.
+  - Known limitations documented in WP-17: recruiter prior tuned for run4 policy (heuristic-only fallback validation 245.96; public heuristic 342.78 unchanged); non-validation extra seed suite (500000..500015) had policy-side 1 crash / 10 NFZ events; weaker validation maps remain gen_900012/gen_900004/gen_900015 (~274-293) but all above prior worst-map baseline. Future work could add more PPO training/worst-map oversampling or a learned recruiter prior, but no blocking issues remain.
+- **Handoff:** Project complete. Full history, commands, score tables, and known limitations are recorded in `docs/PROGRESS.md`.
+
+## V2 Planning — Storm/NFZ/Recon/Heavy findings and WP-19…WP-23 roadmap
+- **Status:** DONE (planning/documentation only)
+- **Date:** 2026-12-30
+- **Findings confirmed by user:**
+  - Storm/surge behavior in v1 is over-conservative: storms/surges only apply `0.55x` speed inside and `2.4x` battery drain on storm-hit/hover/deliver; they do not crash directly. V1 motion planner (`storm_penalty=300`, ring detours), scheduler (`_route_estimate` 2.4x whole-route), and policy mask (`_move_energy_estimate` straight-line multiplier) reject/avoid storm crossings even when the mission is energy-feasible and leave drones stuck around storm-covered hubs/pads. Drones touching storms en route must continue if reserve remains feasible, otherwise divert to a reachable safe pad.
+  - NFZ routing in v1 is greedy one-step ring-point selection, causing a drone to backtrack toward pickup/origin when an NFZ appears mid-route instead of immediate forward course correction around it; NFZs must remain hard-avoided with persistent forward route/tangent replanning.
+  - Recon drones in v1 can immediately charge/return to pad after scanning instead of picking up a feasible revealed package. Recon continuation must evaluate payload capacity and conservative energy plan (storm/surge/wind forecast + reserve to safe pad) and pick/deliver before charging when feasible; heavy orders go to capable drones/relay.
+  - Recruiter v1 explicitly set `heavy_utility=0.0` and public drafts had no HEAVY. V2 recruiter must be adaptive config-only with a soft guarantee of at least one HEAVY when a valid heavy-inclusive draft fits budget/max fleet size; policy training must include mixed/heavy drafts.
+  - Primary target is always **no crashes**; reserve/safety constraints dominate storm crossings.
+- **Decisions taken (user-confirmed):**
+  - Adaptive recruiter with soft heavy guarantee.
+  - Retrain v2 weights first, then implement planner/scheduler/recruiter improvements (WP-19 first, WP-20 planner, WP-21 scheduler/recon, WP-22 recruiter, WP-23 alignment retrain/hardening/final acceptance).
+  - Add WPs from WP-19 onward for v2 and update `docs/PLAN.md` with these findings.
+- **Files modified:** `docs/PLAN.md` (section 3.6 V2 findings/requirements + milestone 7), `docs/WORK-PROCESS.md` (new Phase 6 WPs WP-19…WP-23 + summary table), `docs/PROGRESS.md` (this entry), `AGENT.md`, `README.md` (v2 roadmap note).
+- **Remaining substeps / next WP:** begin **WP-19 — V2 feature schema and initial retrained weights** (v2 feature/version, training config/curriculum/domain randomization, initial retrained weight artifact, tests, and evaluation).
