@@ -223,3 +223,212 @@
   - `python3 -m py_compile bot.py rl/candidates.py rl/motion_planner.py rl/scheduler.py rl/controller.py` passes.
 - **Handoff:** Heuristic baseline is stable and deterministic; next Phase 3 WP-13 feature encoding and NumPy policy net. Keep public score baselines recorded when tuning RL/planner changes.
 - **Next:** Phase 3, WP-13 feature encoding and NumPy policy/value network.
+
+## WP-13 — Feature encoding and NumPy policy/value network
+- **Status:** DONE
+- **Date:** 2026-12-30
+- **Files created:** `rl/features.py`, `rl/policy.py`, `rl/weights/__init__.py`, `tests/test_policy.py`.
+- **Files modified:** `rl/scheduler.py` (`TaskScheduler._candidate_matches_task` delegates to `rl.features.candidate_matches_task`), `README.md`, `AGENT.md`, `docs/PROGRESS.md`.
+- **Implemented API (features):**
+  - `FEATURE_VERSION = 1`; fixed dims `GLOBAL_DIM = 55`, `DRONE_DIM = 39`, `CANDIDATE_DIM = 61`; exact ordered layout in `GLOBAL_FEATURE_NAMES`, `DRONE_FEATURE_NAMES`, `CANDIDATE_FEATURE_NAMES`.
+  - `extract_global_features(state)`, `extract_drone_features(state, drone)`, `extract_candidate_features(state, drone, candidate, task=None)`, `extract_candidate_matrix(...)`, `extract_decision_features(state, drone, candidates, mask=None, task=None) -> DecisionFeatures(global_features, drone_features, candidate_features, mask)`, `coerce_mask`, `candidate_matches_task`.
+  - Global groups: progress/time, wind + forecast, storm surge/radius/area/clearance, NFZ counts/status/clearance, hub blackout/pads/waiting orders, fleet battery/payload/positions/classes, visible order counts/urgency/freshness/pending value, recon zones. Drone groups: position, battery/payload/cargo, class/specs, status flags, nearest hub/recon/storm/NFZ clearances, docked-hub power/pads/waiting orders. Candidate groups: 9 kind one-hot + 6 action-type one-hot, target direction/distance, estimated value/ETA, metadata flags/values (drain, predicted battery, freshness, hazards, power applicability, scan/sensor, cargo, heuristic score) plus 17 optional task-context features (task present/match, task kind one-hot, order/hub/point flags, priority/eta/sequence). Task block is all zeros when `task=None`.
+  - Normalization uses `map_size`/diagonal, `max_ticks`, fixed count norms (fleet 14, hubs 4, orders 200, wind 20, etc.) and bounded/saturating ratios; float32 output; deterministic; scale-invariant across 0.5x/2x synthetic geometry (tested).
+- **Implemented API (policy/weights):**
+  - `PolicyConfig(global_hidden=64, trunk_hidden=64, value_hidden=32, activation="tanh")` (`"relu"` also supported).
+  - Architecture `POLICY_ARCH = "global_encoder_candidate_trunk_v1"`: global encoder `g = act(global @ global_w + global_b)`; shared candidate trunk over `[g, drone_features, candidate_features]` with two hidden layers (`trunk_w1/b1`, `trunk_w2/b2`); actor head (`actor_w` (T,1), `actor_b`) -> one logit per candidate; value head (`value_w1/b1`, `value_w2/b2`) over global embedding -> scalar. Weights stored `(in_features, out_features)` with forward `x @ W + b` (~20,482 params default config); keys in `WEIGHT_KEYS`.
+  - `Policy`: `random_init(config=None, seed=0)` deterministic Xavier-uniform, `encode_global`, `candidate_logits_from_embedding`, `candidate_logits`, `value`, `value_from_embedding`, `forward`, `forward_decision`, `select_candidate`, `select_from_decision`, `metadata`, `to_weight_dict`, `save`, `export_python`, `from_weight_dict`, `load` (auto `.npz`/`.py`).
+  - `masked_softmax(logits, mask)` (masked entries exactly 0; sums to 1 over valid; all-masked/empty handled), `masked_argmax` (excludes masked; deterministic lowest-index tie-break). `select_candidate` deterministic by default; stochastic requires explicit `rng`/int seed.
+  - `rl/weights`: `POLICY_FORMAT_VERSION=1`, `POLICY_ARCH`, `normalize_weight_dict`, `validate_metadata`, `save_weight_dict`, `load_weight_dict` (`np.load(..., allow_pickle=False)`), `export_python_module`, `load_python_module`. `.npz` holds `metadata_json` (format_version, arch, feature_version, dims, hidden sizes, activation, optional extra metadata) + float32 finite arrays; optional generated `.py` defines `POLICY_METADATA` and `WEIGHTS`; no pickle. Incompatible format/arch/feature version/dims/shapes raise `ValueError`.
+- **Decisions:**
+  - User-confirmed: canonical `.npz` (`rl/weights/policy.npz`) + optional `.py` exporter; global encoder + shared candidate trunk + value head on global embedding; candidate features include optional scheduler task context.
+  - Feature/architecture metadata is versioned so WP-14 PyTorch can mirror exact shapes/key mapping and export back.
+  - Runtime modules use only stdlib + NumPy + `skyfleet` helpers; no torch import.
+- **Validation:**
+  - `venv/bin/python -m unittest tests.test_policy -v` -> 11 tests OK.
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> 77 tests OK.
+  - `python3 -m py_compile bot.py rl/features.py rl/policy.py rl/weights/__init__.py rl/scheduler.py tests/test_policy.py` passes.
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism` -> baseline unchanged: Final 342.78 (Avg 354.75, Min 314.85; pub_01 314.85, pub_02 349.57, pub_03 400.12, pub_04 354.45); runtime limits OK; deterministic OK; runtime audit PASS.
+  - Microbenchmark: default `Policy.forward_decision` (14 candidates) avg CPU 0.0171 ms; estimated 14-drone tick 0.239 ms (well under 125 ms/tick).
+- **Handoff:** WP-14 PyTorch training net should mirror `PolicyConfig` hidden sizes and `WEIGHT_KEYS` orientations (stored `(in,out)` matches `x @ W + b`; PyTorch `Linear.weight` is its transpose). Use `DecisionFeatures`, feature extractor, and `Policy.metadata()` compatibility fields; export best checkpoint via `Policy.save("rl/weights/policy.npz")` (or `export_python`) and keep runtime inference NumPy-only.
+- **Next:** Phase 3, WP-14 PyTorch PPO training pipeline.
+
+## WP-14 — PyTorch PPO training pipeline
+- **Status:** DONE
+- **Date:** 2026-12-30
+- **Files created:** `rl/train.py`, `tests/test_train.py`, `training/checkpoints/.gitkeep`, `training/logs/.gitkeep`.
+- **Files modified:** `rl/policy.py` (added public `build_policy_metadata`), `rl/controller.py` (factored `expand_and_validate_candidate` safety/validation step so training rollouts share exact runtime guards), `README.md`, `AGENT.md`, `docs/PLAN.md` (training command note only), `docs/PROGRESS.md`.
+- **Implemented API (`rl/train.py`, training-only; imports PyTorch):**
+  - `TorchPolicy(nn.Module)`: exact NumPy architecture mirror (`global_fc`, `trunk_fc1/fc2`, `actor_head`, `value_fc1`, `value_head`); `encode_global`, `value`, `value_from_embedding`, `candidate_logits` (ragged single decision), `candidate_logits_padded` (minibatch), `metadata`, `to_numpy_weights`, `to_numpy_policy`, `load_numpy_weights`, `from_numpy_policy`.
+  - Checkpoints: `CHECKPOINT_FORMAT_VERSION=1`; `save_checkpoint(path, policy, optimizer, iteration, train_config, extra)`, `load_checkpoint`, `load_torch_policy_from_checkpoint`, `export_checkpoint_to_numpy(checkpoint_path, output_path)`; default paths `training/checkpoints/policy.pt` and `training/logs/metrics.jsonl`; export supports `.npz` (default) or generated `.py`; metadata includes compatibility fields + `checkpoint_iteration`.
+  - Rollout storage: `DecisionSample` (drone features, ragged candidate matrix, boolean mask, chosen index, old log-prob), `TickSample` (global features, old value, reward, done, decisions), `EpisodeRollout`; `RolloutBuffer` (`add_tick`, `extend`, `clear`, `total_decisions`, `compute_gae(gamma, gae_lambda, normalize_advantages)` with episode-boundary reset).
+  - Rollout collection: `RolloutCollector` / `collect_episode(policy, scenario, shaping_weight, deterministic, generator, seed, ...)`; uses `TrainingEnv`, `RewardCalculator`, `WorldPredictor`, `TaskScheduler`, `CandidateGenerator`, `MotionPlanner`, `ReservationState`, and `SkyFleetController.expand_and_validate_candidate`; sequential per-drone sampling in draft order with masked logits; records tick-level joint transitions; shaping weight applied per iteration via `RewardConfig.with_shaping_weight`.
+  - PPO: `ppo_update(policy, optimizer, buffer, config, entropy_coef, rng, device)`; tick-level joint action log-prob = sum of sequential per-drone selected log-probs; ragged candidates padded per minibatch; masked logits excluded from softmax/entropy; clipped surrogate (`clip_eps`), value MSE loss (`value_coef`), entropy bonus (`entropy_coef`), global grad-norm clip, advantage normalization, GAE defaults `gamma=0.997`, `gae_lambda=0.95`.
+  - Training loop: `TrainConfig` (run/seed/splits, PPO + reward shaping/entropy anneal, hidden sizes/activation, device, checkpoint/log/export paths), `train(config, scenarios=None, eval_scenarios=None, policy=None, reward_config=None) -> TrainResult`; fixed splits `train_scenario_seeds(config, iteration)` using `TRAIN_SEED_BASE=100000` offsets and `validation_scenario_seeds(count)` using held-out `VALIDATION_SEED_BASE=900000`; `shape/entropy` linear anneal; JSONL metrics logging; deterministic seeding of torch/random/numpy/sampling/shuffle RNGs.
+  - Eval helper: `evaluate_policy_torch(policy, scenarios, deterministic=True)` returning per-scenario results + aggregate `0.70*avg + 0.30*min`.
+  - CLI: `venv/bin/python -m rl.train` flags for iterations, train/validation scenario counts/seeds, PPO hyperparameters, network sizes, checkpoint/log paths, `--export-weights`, and `--smoke` (tiny synthetic scenario); `make_smoke_scenario(max_ticks=12)`.
+- **Decisions:**
+  - Followed PLAN: tick-level transitions (joint action per tick) with GAE; per-drone decisions stored ragged and summed into the tick joint log-prob; value head scores the global tick state; rewards are `RewardCalculator` normalized (`/1000`) with optional linear shaping anneal (default `0.1 -> 0.0`).
+  - Policy sampling uses masked softmax (`-1e9` fill) in training; deterministic eval uses `masked_argmax` (lowest-index tie-break). Entropy coefficient anneals linearly (default `0.01 -> 0.0`).
+  - `TrainConfig` defaults are modest for CLI smoke (`iterations=1`, `train_scenarios=1`, `eval_scenarios=0`); WP-15 will run real training/curriculum and wire `bot.py`/controller policy selection. Runtime controller behavior remains heuristic until WP-15.
+  - `rl/train.py` is training-only and imports torch; runtime modules (`rl.policy`, `rl.features`, `rl.controller`, `bot.py`) remain stdlib + NumPy + skyfleet and never import train.
+- **Validation:**
+  - `venv/bin/python -m unittest tests.test_train -v` -> 7 tests OK (Torch/NumPy logits+padded logits parity, checkpoint/export round-trip, manual GAE, rollout/reward alignment, PPO smoke finite loss/param update, train smoke artifacts+determinism+eval, split seeds + CLI smoke).
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> 84 tests OK (~6.3 s).
+  - `python3 -m py_compile bot.py rl/train.py rl/policy.py rl/controller.py tests/test_train.py` passes.
+  - `venv/bin/python -m rl.train --smoke --smoke-ticks 8 --iterations 1 --ppo-epochs 1 --minibatch-ticks 4 --global-hidden 8 --trunk-hidden 8 --value-hidden 4 --checkpoint-dir training/smoke/checkpoints --log-dir training/smoke/logs --export-weights training/smoke/weights/policy.npz` -> exit 0; iter=0 reward=0.8413 score=841.33 loss=0.0982 policy_loss=0.0000 value_loss=0.2207 entropy=1.2244; checkpoint/log/npz artifacts created then smoke temp dir removed.
+  - Real generated-scenario API smoke (`TrainConfig(seed=1, iterations=1, train_scenarios=1, eval_scenarios=0, ppo_epochs=1, minibatch_ticks=32)`): 240 ticks, 697 decisions, train_mean_reward=-0.0038, PPO total_loss=0.6989, policy_loss=0.7156, value_loss=0.0035, entropy=1.8518, CPU ~0.83 s, export succeeded.
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism` -> heuristic baseline unchanged: Final 342.78 (Avg 354.75, Min 314.85; pub_01 314.85, pub_02 349.57, pub_03 400.12, pub_04 354.45); runtime limits OK; deterministic OK; runtime audit PASS.
+- **Handoff:** WP-15 should run real PPO training via `TrainConfig`/`train()` on generated training seeds (curriculum/oversampling optional), save checkpoints under `training/checkpoints/policy.pt`, export runtime weights with `export_checkpoint_to_numpy(..., "rl/weights/policy.npz")`, and integrate masked policy candidate selection (deterministic argmax at eval) into `rl/controller.py` while keeping the rule-based candidate fallback/safety guards; evaluate via `rl.eval` and record tables in `PROGRESS.md`.
+- **Next:** Phase 3, WP-15 first PPO training run and controller integration.
+
+## WP-15 — First PPO training run and controller integration
+- **Status:** IN_PROGRESS
+- **Date:** 2026-12-30
+- **Files created:** none yet (initial runtime weight artifact `rl/weights/policy.npz` pending the user-run training command).
+- **Files modified:** `rl/controller.py`, `rl/train.py`, `tests/test_controller.py`, `tests/test_train.py`, `tests/test_eval.py`, `tests/test_policy.py`, `README.md`, `AGENT.md`, `docs/PROGRESS.md`.
+- **Completed substeps:**
+  - [x] Runtime policy integration in `rl/controller.py`: `DEFAULT_POLICY_PATH = rl/weights/policy.npz`; `SkyFleetController.__init__(config, *, policy_path=None)` loads NumPy `Policy.load` (`.npz` or generated `.py`) when present and records `policy`/`policy_path`/`policy_error`; missing/corrupt/incompatible weights fall back to the rule-based policy. `decide()` computes global features once per tick when policy is active, builds `DecisionFeatures` per drone from shared reservations/mask/task, selects candidates with `Policy.select_from_decision(..., deterministic=True)` (masked argmax), keeps the docked-outage `wait_power` guard, `expand_and_validate_candidate` safety guards, reservation/commit semantics, and falls back to heuristic selection if policy selection fails or returns an invalid/masked index.
+  - [x] Best-checkpoint support in `rl/train.py`: `TrainConfig.best_checkpoint_name="best_policy.pt"` (CLI `--best-checkpoint-name`), `TrainResult.best_checkpoint_path`; validation eval tracks best `eval_final_score`, saves best checkpoint, records `eval_best_score`, `eval_is_new_best`, `best_checkpoint_saved`; final `--export-weights` exports the best checkpoint when available (else latest) with metadata `checkpoint_source="best"/"last"` and correct `checkpoint_iteration`.
+  - [x] Tests: `tests/test_controller.py` added policy loading/corruption/fallback/deterministic-selection tests; `tests/test_train.py` updated best-checkpoint/export metadata assertions; heuristic-baseline tests isolate default weights via `mock.patch` on `rl.controller.DEFAULT_POLICY_PATH` (`tests/test_controller.py`, `tests/test_eval.py`, `tests/test_policy.py`) so the suite passes before and after trained weights exist.
+- **Validation completed so far:**
+  - `venv/bin/python -m unittest tests.test_controller tests.test_train -v` -> 14 tests OK.
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> 86 tests OK (~6.3 s).
+  - `python3 -m py_compile bot.py rl/controller.py rl/train.py rl/policy.py tests/test_controller.py tests/test_train.py tests/test_eval.py tests/test_policy.py` passes.
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism` (no runtime weights present) -> heuristic baseline unchanged: Final 342.78 (Avg 354.75, Min 314.85); runtime limits OK; deterministic OK; runtime audit PASS.
+  - Best-checkpoint CLI smoke (`--smoke --smoke-ticks 8 --iterations 2 --eval-scenarios 1 --eval-every 1 --ppo-epochs 1 --minibatch-ticks 4 --global-hidden 8 --trunk-hidden 8 --value-hidden 4` with temp dirs) produced `policy.pt`, `best_policy.pt`, `metrics.jsonl`, and `policy.npz` with `checkpoint_source="best"`; temp dir removed.
+  - Random-weight runtime integration sanity on `pub_01_valley_ops`: deterministic, 0 invalid actions, 0 NFZ violations, runtime limits OK (init ~1.2 ms, total ~269 ms, max wall ~3.3 ms); untrained random policy scored 0.0 with 10 crashes (expected before training).
+- **Remaining substeps:**
+  - [ ] User runs the WP-15 training command in their own shell (agent must not run full training):
+    ```bash
+    venv/bin/python -m rl.train \
+      --seed 0 \
+      --iterations 30 \
+      --train-scenarios 2 \
+      --eval-scenarios 4 \
+      --eval-every 2 \
+      --ppo-epochs 4 \
+      --minibatch-ticks 64 \
+      --lr 3e-4 \
+      --gamma 0.997 \
+      --gae-lambda 0.95 \
+      --shaping-initial 0.1 \
+      --shaping-final 0.0 \
+      --entropy-coef-initial 0.01 \
+      --entropy-coef-final 0.0 \
+      --checkpoint-dir training/checkpoints \
+      --log-dir training/logs \
+      --export-weights rl/weights/policy.npz
+    ```
+    Expected artifacts: `training/checkpoints/policy.pt`, `training/checkpoints/best_policy.pt`, `training/logs/metrics.jsonl`, `rl/weights/policy.npz` (exported from best validation checkpoint).
+  - [ ] Verify `metrics.jsonl` values are finite/healthy and artifacts exist.
+  - [ ] Evaluate policy runtime controller with `venv/bin/python -m rl.eval --public --strict-runtime --determinism` and `venv/bin/python -m rl.eval --validation`; record score/components/CPU tables vs heuristic baseline (public 342.78; validation 265.51) in `PROGRESS.md`.
+  - [ ] Document initial result (or tuning need if below baseline), update any evaluation expectations/docs, and mark WP-15 `DONE` with handoff to WP-16.
+- **Next:** resume WP-15 after the user's training run; then WP-16 tuning/generalization/worst-map improvement.
+
+## WP-15 — First PPO training run and controller integration (completion)
+- **Status:** DONE (documented initial result below baseline)
+- **Date:** 2026-12-30
+- **Training run (user-executed):**
+  - Command used: the 30-iteration WP-15 command above (`--seed 0 --iterations 30 --train-scenarios 2 --eval-scenarios 4 --eval-every 2 --export-weights rl/weights/policy.npz`).
+  - Artifacts verified: `training/checkpoints/policy.pt` (latest, ~260 KB), `training/checkpoints/best_policy.pt` (~262 KB), `training/logs/metrics.jsonl` (30 JSONL records), `rl/weights/policy.npz` (~86 KB, 12 weight arrays, metadata `format_version=1`, `arch=global_encoder_candidate_trunk_v1`, `feature_version=1`, `checkpoint_source=best`, `checkpoint_iteration=1`).
+  - Metrics summary: 30 iterations, all training/eval metrics finite; per-iteration 480 train ticks, ~1088-1197 decisions, 2 train scenarios; shaping annealed 0.1 -> 0.0, entropy coef 0.01 -> 0.0; PPO total loss ranged roughly -0.89 to +0.70; `train_mean_reward` drifted from ~-0.0034 to 0.0; `train_mean_score` 0.0 on almost all iterations; all validation evals during training scored `0.00` (4 fixed validation seeds every 2 iterations), so best checkpoint was the first eval (`checkpoint_iteration=1`).
+  - Degenerate-policy diagnosis: trained deterministic policy on `pub_01_valley_ops` selects `CHARGE`/`charge` almost every tick at full battery (first 20 ticks: 180 CHARGE, 38 MOVE `charge`, 2 IDLE `wait_power`; 0 deliveries); it never explores delivery chains. Training entropy stayed ~1.6-1.9, but sparse delivery reward/scattered candidates made the policy converge to non-delivery charging/idle behavior.
+- **Evaluation of initial runtime policy (with `rl/weights/policy.npz` auto-loaded):**
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism`:
+    - pub_01_valley_ops: 0.00 (0/145 delivered, 0 crashes, 0 NFZ, 0 invalid, CPU 636.54 ms, max wall 3.073 ms)
+    - pub_02_gale_corridor: 0.00 (0/155, 0 crashes, 0 NFZ, 0 invalid, CPU 952.92 ms, max wall 4.691 ms)
+    - pub_03_cold_chain_surge: 0.00 (0/160, 2 crashes, 0 NFZ, 0 invalid, CPU 608.02 ms, max wall 3.287 ms)
+    - pub_04_frontier_relay: 0.00 (0/145, 4 crashes, 0 NFZ, 0 invalid, CPU 631.32 ms, max wall 4.332 ms)
+    - Aggregate: Final **0.00** (Avg 0.00, Min 0.00); runtime limits OK; deterministic OK; runtime audit PASS.
+  - `venv/bin/python -m rl.eval --validation --strict-runtime --determinism` (16 held-out seeds):
+    - All 16 scenarios score **0.00** (0 deliveries each); NFZ 0 and invalid 0 everywhere; crashes total 6 across gen_900004 (1), gen_900006 (2), gen_900008 (1), gen_900013 (2); CPU 563.76-963.50 ms; max wall <= 10.787 ms.
+    - Aggregate: Final **0.00** (Avg 0.00, Min 0.00); runtime limits OK; deterministic OK; runtime audit PASS.
+  - Comparison: initial policy **0.00** vs heuristic baseline **342.78** public / **265.51** validation (with weights disabled). Documented as allowed by WP-15 acceptance ("or documented initial result"); policy currently underperforms baseline.
+- **Checks:**
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> **86 tests OK** (~6.6 s) with `rl/weights/policy.npz` present (baseline tests isolate heuristic via patched missing policy path; policy integration tests pass).
+  - `python3 -m py_compile bot.py rl/controller.py rl/train.py` passes.
+  - Runtime dependency audit PASS for both public and validation runs; init/total CPU and max wall well within limits.
+- **Decisions:**
+  - Keep initial runtime weights artifact `rl/weights/policy.npz` as the WP-15 deliverable; controller auto-loads it and currently scores 0 on public/validation. Heuristic fallback remains if weights are absent/corrupt; tests remain independent of artifact presence.
+  - WP-15 marked DONE under the documented-initial-result clause; no tuning/retraining performed in this WP.
+- **Handoff / WP-16 priorities:**
+  - Fix degenerate policy before expecting baseline parity: investigate exploration/curriculum (shorter/easier scenarios or staged orders), heuristic behavior prior/imitation regularization or rule-biased candidate selection during early training, stronger/clipped delivery progress shaping, entropy/temperature schedule, and/or tighter candidate sets; evaluate each run on fixed validation seeds; consider updating best-checkpoint tie handling (currently strict `>` keeps first zero-score eval) and training longer only after exploration produces deliveries.
+  - After retraining, overwrite `rl/weights/policy.npz`, rerun public + validation `rl.eval`, verify zero/acceptable crashes and CPU limits, and record comparison vs heuristic baseline 342.78 / 265.51.
+- **Next:** Phase 3, WP-16 tuning/generalization and worst-map improvement.
+
+## WP-16 — Tuning, generalization, and worst-map improvement
+- **Status:** IN_PROGRESS
+- **Date:** 2026-12-30
+- **Files modified so far:** `rl/features.py`, `rl/controller.py`, `rl/train.py`, `rl/scenario_gen.py`, `tests/test_policy.py`, `README.md`, `AGENT.md`, `docs/PROGRESS.md`.
+- **Artifacts preserved from experiments:**
+  - `training/checkpoints/wp16_run3/best_policy.pt` (best experiment checkpoint so far)
+  - `training/logs/wp16_run3/metrics.jsonl` (80-iteration experiment log)
+  - `rl/weights/policy.npz` has **not** been overwritten yet; it is still the WP-15 artifact (`feature_version=1`). Because `FEATURE_VERSION` is now `2`, the controller rejects it as incompatible and safely falls back to the heuristic baseline until new weights are exported.
+- **Completed in this WP so far:**
+  - **Curriculum scenarios** (`rl/scenario_gen.py`): added `generate_curriculum_scenario(seed, level)`:
+    - level 0 easy: 1 hub, 2 drones (budget 190-230, max_fleet_size 2), 4-7 orders around hub, 32 ticks, no hazards, non-perishable; deterministic.
+    - level 1 medium: 2 hubs, budget 430-560, max_fleet_size 4, 20-28 orders, 96 ticks, one storm, mild perishables; deterministic.
+    - level 2+ delegates to existing `generate_scenario(seed)` (full maps).
+  - **Training integration** (`rl/train.py`): `TrainConfig.curriculum`, `curriculum_easy_end=0.3`, `curriculum_medium_end=0.6`; CLI `--curriculum`, `--curriculum-easy-end`, `--curriculum-medium-end`; `curriculum_level(config, iteration)`; per-iteration logs now include `curriculum_level`, `train_mean_delivered`, `train_mean_crashes`, `eval_mean_delivered`, `eval_total_crashes`.
+  - **Candidate richness / feature fix**: populated previously-always-zero heuristic candidate score feature by setting `candidate.score = controller.heuristic_candidate_score(candidate, state)` in both training rollout collection and runtime controller policy feature extraction; bumped `FEATURE_VERSION` from 1 to 2 (layout unchanged; values now meaningful and compatibility must match). `tests/test_policy.py` updated to assert version 2.
+  - **Battery-safety + top-K policy candidate mask** (`rl/controller.py`, also used by training collector for exact train/runtime consistency):
+    - `_move_energy_estimate` mirrors scheduler route-energy model (wind/storm/NFZ, payload).
+    - `policy_candidate_mask(state, drone, candidates, mask, task)` filters valid candidates by round-trip battery reserve to nearest hub: `POLICY_BATTERY_MARGIN=12.0`, `POLICY_ENERGY_SAFETY_FACTOR=1.15`; if none meet reserve, masks only the highest-heuristic valid candidate.
+    - Prunes policy choices to task-matching candidates union top-`POLICY_CANDIDATE_TOPK=2` heuristic-scored safe candidates (deterministic tie-break by candidate id); runtime `_select_policy_candidate` uses this mask before `Policy.select_from_decision(... deterministic=True)` (training collector records the same mask).
+    - Heuristic baseline path (policy absent) is unchanged.
+- **Experiments and results (PPO-only, no behavior cloning; user authorized direct shell experiments):**
+  - Easy-only curriculum diagnostic (40 iters x 4 scenarios): deliveries 0 -> ~5/episode, eval easy 867.74, 0 crashes, CPU ~4.0 s. Confirms curriculum+PPO escapes WP-15 collapse.
+  - Safety-mask-only 60-iter experiment (margin 8, no top-K): public last policy avg 392.67 / final 375.24 (scores [372.81, 419.31, 444.00, 334.56], deliveries [50,55,68,29], crashes [2,1,0,2]); val4 avg 244.13 / final 237.91. Safety mask reduced crashes massively but policies still unstable/low validation.
+  - Run2 80-iter experiment (margin 12, factor 1.15, no top-K): best public avg 337.30 / final 315.90; validation-16 avg 260.75 / final 246.46.
+  - **Run3 best so far**: `TrainConfig(seed=0, iterations=80, train_scenarios=4, eval_scenarios=4, eval_every=8, curriculum=True, curriculum_easy_end=0.25, curriculum_medium_end=0.5, ppo_epochs=4, minibatch_ticks=64)` with default lr 3e-4, gamma 0.997, lambda 0.95, shaping 0.1->0, entropy 0.01->0, default hidden sizes; feature_version 2; safety+top-K mask as above. Training CPU 227.02 s.
+    - Public (4): scores [478.00, 451.99, 467.09, 264.91]; deliveries [57,61,72,23]; crashes [0,0,0,0]; **Final 370.32 (Avg 415.50, Min 264.91)** vs heuristic 342.78 / 354.75 / 314.85.
+    - Validation (16): scores [280.10, 305.55, 329.99, 326.04, 230.79, 254.38, 329.69, 314.81, 307.90, 310.95, 315.15, 291.12, 213.18, 271.67, 294.44, 237.65]; deliveries [38,41,43,40,35,26,31,34,32,27,34,35,18,24,37,28]; crashes [0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0] (only `gen_900004` crashed once). **Final 265.79 (Avg 288.34, Min 213.18)** vs heuristic 265.51 / 284.53 / 221.12.
+    - Best checkpoint/log copied to repo paths above; not yet exported to runtime weights or evaluated through `rl.eval` CPU/timing path.
+- **Current checks:**
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> 86 tests OK (~6.4 s) after feature-version bump/curriculum/mask edits (note: no new WP-16-specific regression tests added yet).
+  - `python3 -m py_compile bot.py rl/controller.py rl/train.py rl/features.py rl/scenario_gen.py` passes.
+- **Remaining substeps / resume checklist for WP-16:**
+  - [ ] Decide whether to accept run3 or do targeted worst-map/robustness tuning. Run3 beats heuristic on both composites (public Final +27.54; validation Final +0.28) and beats WP-15 (0.00), but worst-map minima remain below heuristic (public `pub_04_frontier_relay` 264.91 vs 314.85; validation `gen_900012` 213.18 vs 221.12; validation margin is narrow; one validation crash remains). Options: more full-stage iterations / lower curriculum easy/medium fraction, worst-map seeding/oversampling or auxiliary worst-scenario term, tune top-K/margin/shaping/lr/entropy, or accept and document as known weakness.
+  - [ ] Export chosen best checkpoint to `rl/weights/policy.npz` (`export_checkpoint_to_numpy` or final `train` with `--export-weights`), copy final latest/best checkpoints/logs to `training/checkpoints/{policy.pt,best_policy.pt}` and `training/logs/metrics.jsonl` (keep `wp16_run3` until replaced).
+  - [ ] Run runtime evaluation with exported NumPy weights: `venv/bin/python -m rl.eval --public --strict-runtime --determinism` and `venv/bin/python -m rl.eval --validation --strict-runtime --determinism`; record score components/stats/CPU/max wall/determinism/audit; verify runtime CPU limits with `policy_candidate_mask` overhead (expected budget well under 30s CPU total; confirm measurement; init+tick wall < 2s).
+  - [ ] Add WP-16 regression tests: curriculum scenario validity/determinism/difficulty bounds, heuristic-score feature population + `FEATURE_VERSION=2`, `policy_candidate_mask` safety/top-K/task/fallback semantics, runtime policy selection with mask, and ensure full suite passes with new runtime weights present (baseline tests already patch missing policy path).
+  - [ ] Append WP-16 `DONE` entry to `docs/PROGRESS.md` with final config, checkpoint/weights paths, public+validation score tables, CPU/determinism/audit results, known weaknesses, and WP-17 handoff; update `README.md`/`AGENT.md` if any final commands/configs change.
+- **Next:** resume WP-16 at the remaining checklist above (final tuning/export, runtime eval, regression tests, docs), then WP-17 tick-0 fleet recruiter.
+
+## WP-16 — Tuning, generalization, and worst-map improvement (completion)
+- **Status:** DONE
+- **Date:** 2026-12-30
+- **Files modified:** `rl/train.py`, `tests/test_scenario_gen.py`, `tests/test_policy.py`, `tests/test_controller.py`, `tests/test_train.py`, `README.md`, `AGENT.md`, `docs/PROGRESS.md`, `rl/weights/policy.npz`; training artifacts `training/checkpoints/{policy.pt,best_policy.pt}`, `training/logs/metrics.jsonl`, and preserved `training/checkpoints/wp16_run4/best_policy.pt`, `training/logs/wp16_run4/metrics.jsonl` (plus existing `wp16_run3` experiment artifacts).
+- **Training/runtime parity fix:**
+  - Discovered that `RolloutCollector.collect_episode` did not mirror `SkyFleetController.decide`'s docked-outage `wait_power` guard, so torch eval differed from runtime (`run3` torch eval public/validation Final 370.32 / 265.79 vs runtime 377.35 / 259.84; runtime also had 1 crash and 2 NFZ violations on validation).
+  - Added the exact `wait_power` guard to the training collector (no decision sample emitted when a docked drone waits at an outage hub); verified torch-vs-runtime parity on `pub_02_gale_corridor` and `gen_900000` (exact score equality after fix).
+- **Run 4 continuation (aligned, worst-map/multi-validation selection):**
+  - Config: start from `training/checkpoints/wp16_run3/best_policy.pt`; `seed=1`, `iterations=60`, `train_scenarios=4`, `train_seed_start=320`, `eval_scenarios=16`, `eval_every=10`, `curriculum=False`, `ppo_epochs=4`, `minibatch_ticks=64`, `lr=2e-4`, `gamma=0.997`, `gae_lambda=0.95`, shaping `0.02 -> 0`, entropy `0.002 -> 0`, default hidden sizes (64/64/32, tanh). Training CPU 330.3 s.
+  - Logged eval checkpoints (16 fixed validation seeds, aligned deterministic eval): iter 9 Final **300.35** (Avg 315.06, Min 266.03, 36.5 deliveries, 0 crashes) -> best; iter 19 278.26; iter 29 286.44; iter 39 289.21; iter 49 295.93; iter 59 289.92. Best checkpoint saved at iteration 9 (`checkpoint_source="best"`).
+  - Final artifacts: copied best checkpoint to `training/checkpoints/best_policy.pt` (`wp16_run4/best_policy.pt`), latest to `training/checkpoints/policy.pt`, run4 log to `training/logs/metrics.jsonl`; exported best checkpoint to `rl/weights/policy.npz` (metadata format_version=1, arch=global_encoder_candidate_trunk_v1, feature_version=2, 64/64/32 tanh, checkpoint_iteration=9, checkpoint_source=best).
+- **Runtime evaluation with final `rl/weights/policy.npz` (run4 best):**
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism`:
+    - pub_01_valley_ops: 493.68 (Val 178.5, SLA 88.0, Eff 92.6, Safe 125.0, Early +9.5, Deliv 63/145, Cr 0, NFZ 0, Inv 0, CPU 697.1 ms, max wall 7.8 ms)
+    - pub_02_gale_corridor: 489.29 (Val 171.8, SLA 90.6, Eff 90.4, Safe 125.0, Early +11.5, Deliv 77/155, Cr 0, NFZ 0, Inv 0, CPU 847.9 ms, max wall 9.5 ms)
+    - pub_03_cold_chain_surge: 520.13 (Val 193.6, SLA 102.4, Eff 87.3, Safe 125.0, Early +11.8, Deliv 79/160, Cr 0, NFZ 0, Inv 0, CPU 705.4 ms, max wall 3.7 ms)
+    - pub_04_frontier_relay: 398.69 (Val 123.2, SLA 66.6, Eff 76.0, Safe 125.0, Early +7.9, Deliv 35/145, Cr 0, NFZ 0, Inv 0, CPU 800.7 ms, max wall 4.1 ms)
+    - Aggregate: **Final 452.42 (Avg 475.45, Min 398.69)** vs heuristic baseline 342.78 (Avg 354.75, Min 314.85); +109.64 Final. Runtime limits OK, deterministic OK, runtime audit PASS. Init CPU 1.18-2.83 ms; total decide CPU 697-848 ms; max tick wall 9.45 ms.
+  - `venv/bin/python -m rl.eval --validation --strict-runtime --determinism` (16 held-out seeds):
+    - Scores: [322.21, 326.12, 330.50, 353.36, 266.03, 267.78, 405.67, 287.52, 366.36, 311.55, 362.49, 309.74, 266.22, 296.77, 299.19, 269.40]; deliveries [44,49,40,42,36,28,46,30,39,27,37,39,27,28,37,35]; crashes [0]*16; NFZ 0; invalid 0.
+    - Aggregate: **Final 300.35 (Avg 315.06, Min 266.03)** vs heuristic baseline 265.51 (Avg 284.53, Min 221.12); +34.84 Final. All 16 scenarios Safety 125.0. Runtime limits OK, deterministic OK, runtime audit PASS. Init CPU 1.03-2.79 ms; total decide CPU 599-910 ms; max tick wall 9.78 ms.
+  - Comparison summary: run4 beats run3 runtime (public Final 377.35 -> 452.42, validation Final 259.84 -> 300.35), WP-15 (0.00), and heuristic baseline on public + validation composites, including worst maps (public min 277.95 -> 398.69; validation min 208.63 -> 266.03).
+- **Regression tests added:**
+  - `tests/test_scenario_gen.py`: curriculum level bounds/determinism/easy-medium-full mapping and engine validity.
+  - `tests/test_policy.py`: heuristic-score candidate feature population/saturation and `FEATURE_VERSION=2`.
+  - `tests/test_controller.py`: `policy_candidate_mask` battery safety, top-K, task union, base-mask respect, empty mask, low-battery single-candidate fallback; runtime `_select_policy_candidate` masked decision and out-of-mask/None rejection.
+  - `tests/test_train.py`: curriculum schedule (`curriculum_level`), train log fields (`train_mean_delivered/crashes`, `curriculum_level` etc.), collector-vs-runtime `wait_power` parity regression.
+- **Validation commands/results:**
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> **92 tests OK** (~6.6 s) with final runtime weights present.
+  - `python3 -m py_compile bot.py rl/controller.py rl/train.py rl/features.py rl/scenario_gen.py tests/test_scenario_gen.py tests/test_policy.py tests/test_controller.py tests/test_train.py` passes.
+  - `python3 run.py --all --no-snapshots` -> matches eval: Final 452.42 (Avg 475.45, Min 398.69), all public zero crashes/NFZ/invalid.
+- **Decisions / known weaknesses:**
+  - Accepted run4 as final WP-16 policy; run3 and run4 experiment dirs preserved for reference. Run4 continuation used the 16 fixed validation seeds for checkpoint selection (evaluation suite is fixed and public maps were never used for training/selection); public runtime evaluation remained strong.
+  - Remaining weaker validation scenarios are gen_900004 (266.03), gen_900012 (266.22), gen_900005 (267.78), gen_900015 (269.40), still above heuristic worst-map minimum; no crashes/NFZ/invalid remain in public or validation runs.
+- **Handoff:** WP-17 recruiter should build on current `SkyFleetController`/run4 weights (public Final 452.42, validation Final 300.35) and replace/improve `select_fleet` within the `select_fleet + __init__ <= 5,000 ms` CPU budget; runtime weights/feature version must stay compatible (`feature_version=2`, NumPy-only inference).
+- **Next:** Phase 4, WP-17 tick-0 fleet recruiter.

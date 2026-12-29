@@ -28,6 +28,7 @@ from skyfleet.helpers import (
 )
 
 from .candidates import CandidateGenerator, ReservationState
+from .features import candidate_matches_task
 from .forward_model import WorldPredictor, freshness_at
 from .motion_planner import MotionPlanner
 from .types import Candidate, TaskAssignment
@@ -926,30 +927,7 @@ class TaskScheduler:
 
     @staticmethod
     def _candidate_matches_task(candidate: Candidate, task: TaskAssignment) -> bool:
-        if candidate.kind != task.kind:
-            return False
-        if task.kind == "deliver":
-            return bool(set(candidate.target_order_ids) & set(task.order_ids))
-        if task.kind in ("load", "pickup"):
-            if task.hub_id is not None and candidate.target_hub_id != task.hub_id:
-                return False
-            if task.order_ids and candidate.target_order_ids:
-                return bool(
-                    set(candidate.target_order_ids) & set(task.order_ids)
-                )
-            return True
-        if task.kind == "charge":
-            return candidate.target_hub_id == task.hub_id
-        if task.kind == "scan":
-            return (
-                candidate.metadata.get("zone_id")
-                == task.metadata.get("zone_id")
-            )
-        if task.kind in ("unload", "reposition"):
-            return candidate.target_hub_id == task.hub_id or task.hub_id is None
-        if task.kind == "evade":
-            return candidate.kind == "evade"
-        return candidate.kind == "idle"
+        return candidate_matches_task(candidate, task)
 
     def candidates_for_task(
         self,
