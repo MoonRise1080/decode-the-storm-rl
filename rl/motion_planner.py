@@ -70,6 +70,7 @@ class MotionConfig:
     route_reserve_weight: float = 0.25
     route_stop_radius: float = 8.0
     reserve_margin: float = 1.0
+    reserve_energy_factor: float = 1.0
     reserve_sample_count: int = 5
     replan_interval_ticks: int = 16
     route_target_tolerance: float = 2.0
@@ -388,6 +389,7 @@ class MotionPlanner:
         max_ticks: int | None,
         stop_radius: float,
         reserve_margin: float,
+        reserve_energy_factor: float | None = None,
     ) -> dict[str, Any]:
         available_ticks = max(1, int(predictor.max_ticks) - int(tick))
         route_max = (
@@ -396,6 +398,11 @@ class MotionPlanner:
             else max(1, min(int(max_ticks), available_ticks))
         )
         cap = min(route_max, int(self.config.max_route_ticks))
+        energy_factor = (
+            float(self.config.reserve_energy_factor)
+            if reserve_energy_factor is None
+            else float(reserve_energy_factor)
+        )
         return simulate_route(
             drone,
             waypoints,
@@ -407,6 +414,7 @@ class MotionPlanner:
             payload_weight=None,
             require_reserve=True,
             reserve_margin=float(reserve_margin),
+            reserve_energy_factor=energy_factor,
             reserve_every_tick=True,
             reserve_sample_count=int(self.config.reserve_sample_count),
         )
@@ -423,6 +431,7 @@ class MotionPlanner:
         max_ticks: int | None = None,
         stop_radius: float | None = None,
         reserve_margin: float | None = None,
+        reserve_energy_factor: float | None = None,
     ) -> dict[str, Any] | None:
         cfg = self.config
         map_size = float(state.get("map_size", predictor.map_size))
@@ -433,6 +442,11 @@ class MotionPlanner:
         )
         stop_r = float(cfg.route_stop_radius if stop_radius is None else stop_radius)
         margin = float(cfg.reserve_margin if reserve_margin is None else reserve_margin)
+        energy_factor = float(
+            cfg.reserve_energy_factor
+            if reserve_energy_factor is None
+            else reserve_energy_factor
+        )
         max_batt = max(
             1e-9,
             float(
@@ -513,6 +527,7 @@ class MotionPlanner:
                 max_ticks=max_ticks,
                 stop_radius=stop_r,
                 reserve_margin=margin,
+                reserve_energy_factor=energy_factor,
             )
             cost = self._candidate_cost(result, max_batt)
             spec_out = {
@@ -642,6 +657,7 @@ class MotionPlanner:
             "waypoint_index": 0,
             "route_progress_frac": 0.0,
             "route_forward_progress_frac": 0.0,
+            "result": chosen["result"],
             "result_summary": {
                 k: chosen["result"][k]
                 for k in (
@@ -1221,12 +1237,24 @@ class MotionPlanner:
         start_tick: int | None = None,
         max_ticks: int | None = None,
         stop_radius: float = 2.0,
+        reserve_margin: float | None = None,
+        reserve_energy_factor: float | None = None,
     ) -> dict[str, Any]:
         """Simulate a mission-aware multi-tick route and report feasibility."""
         t = (
             int(state.get("tick", predictor.tick))
             if start_tick is None
             else int(start_tick)
+        )
+        margin = float(
+            self.config.reserve_margin
+            if reserve_margin is None
+            else reserve_margin
+        )
+        energy_factor = float(
+            self.config.reserve_energy_factor
+            if reserve_energy_factor is None
+            else reserve_energy_factor
         )
         plan = self._build_plan(
             drone,
@@ -1237,7 +1265,8 @@ class MotionPlanner:
             t,
             max_ticks=max_ticks,
             stop_radius=stop_radius,
-            reserve_margin=self.config.reserve_margin,
+            reserve_margin=margin,
+            reserve_energy_factor=energy_factor,
         )
         if plan is not None:
             waypoints = list(plan["waypoints"])
@@ -1245,6 +1274,7 @@ class MotionPlanner:
             nfz_detour_active = bool(plan["nfz_detour_active"])
             nfz_tangent_side = float(plan["nfz_tangent_side"])
             cost = float(plan["cost"])
+            planned_result = plan.get("result")
         else:
             waypoints = [
                 (
@@ -1256,16 +1286,21 @@ class MotionPlanner:
             nfz_detour_active = False
             nfz_tangent_side = 0.0
             cost = float("inf")
-        result = self._simulate_path(
-            drone,
-            waypoints,
-            state,
-            predictor,
-            t,
-            max_ticks=max_ticks,
-            stop_radius=float(stop_radius),
-            reserve_margin=self.config.reserve_margin,
-        )
+            planned_result = None
+        if isinstance(planned_result, dict):
+            result = dict(planned_result)
+        else:
+            result = self._simulate_path(
+                drone,
+                waypoints,
+                state,
+                predictor,
+                t,
+                max_ticks=max_ticks,
+                stop_radius=float(stop_radius),
+                reserve_margin=margin,
+                reserve_energy_factor=energy_factor,
+            )
         result["route_name"] = route_name
         result["route_cost"] = cost
         result["nfz_detour_active"] = nfz_detour_active

@@ -281,6 +281,7 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 
 ### WP-20 — Storm-aware route simulator and motion planner v2
 - **Depends on:** WP-19
+- **Status:** DONE (see `docs/PROGRESS.md`)
 - **Purpose:** Replace storm-as-hard-blocker behavior with exact soft-cost routing and forward NFZ course correction.
 - **Tasks:**
   - Implement multi-tick route simulation with predicted wind/storm drift/surge expansion, per-tick speed/drain (`0.55x` speed, `2.4x` storm drain), strict battery/crash reserve to a safe pad, and alternate-pad reachability.
@@ -294,6 +295,7 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 
 ### WP-21 — Mission scheduler v2 and recon continuation
 - **Depends on:** WP-20
+- **Status:** DONE (see `docs/PROGRESS.md`; WP-22 next)
 - **Purpose:** Plan missions as safe energy chains: storm crossing, recon pickup continuation, payload/heavy assignment, no panic abort.
 - **Tasks:**
   - Evaluate mission chains `current -> pickup -> deliver -> safe pad` with conservative storm/surge/wind forecast reserves; no-crash constraint dominates; require feasible reserve to a safe online pad (or dock fallback).
@@ -302,9 +304,10 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
   - Payload-aware assignment: heavy handles heavy/batched orders; scouts/runners handle small/fast orders; avoid heavy on low-value long trips; support relays when useful.
   - Implement task continuation/hysteresis so touching a storm en route does not abort a mission while reserve remains feasible; divert only when projected reserve/crash limit requires.
   - Add tests: storm-over-pad mission, en-route storm continuation/divert, recon scan→pickup before charge, heavy-order assignment, blackout/alternate pad, payload limits, conservative reserve with surge uncertainty.
-- **Deliverables:** updated `rl/scheduler.py`, candidate/controller integration, tests.
+- **Deliverables:** new `rl/missions.py` (two-tier mission-chain evaluator), updated `rl/scheduler.py`, candidate/controller integration, `tests/test_mission_scheduler.py` + scheduler/controller/eval tests.
 - **Acceptance:** all targeted tests pass, zero crashes/NFZ/invalid on public+validation, deterministic and CPU limits respected.
 - **Handoff:** document mission-chain API, conservative-reserve assumptions, and metrics in `PROGRESS.md`.
+- **Implementation note (DONE 2026-12-31):** mission-chain evaluator + scheduler v2 implemented; see `docs/PROGRESS.md` WP-21 entry for API, user-confirmed choices, metrics, and handoff to WP-22.
 
 ### WP-22 — Adaptive recruiter v2 with heavy soft guarantee
 - **Depends on:** WP-21
@@ -356,6 +359,6 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 | WP-18 | 5 | Hardening & final acceptance | tests + final evaluation |
 | WP-19 | 6 | V2 feature schema & initial retrained weights | v2 features/weights/tests |
 | WP-20 | 6 | Storm-aware route simulator & motion planner v2 | route/planner + tests |
-| WP-21 | 6 | Mission scheduler v2 & recon continuation | scheduler/candidates + tests |
+| WP-21 | 6 | Mission scheduler v2 & recon continuation | `rl/missions.py`, scheduler/candidates/controller + tests |
 | WP-22 | 6 | Adaptive recruiter v2 with heavy soft guarantee | recruiter v2 + tests |
 | WP-23 | 6 | V2 alignment retrain, hardening & final acceptance | final v2 weights/tests/eval |

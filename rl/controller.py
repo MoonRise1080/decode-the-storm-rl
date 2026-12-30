@@ -408,6 +408,51 @@ class SkyFleetController:
         if int(POLICY_CANDIDATE_TOPK) <= 0:
             return safe
         safe_indices = [idx for idx, keep in enumerate(safe) if keep]
+        task_kind = str(task.kind) if task is not None else ""
+        task_meta = (
+            task.metadata
+            if task is not None and isinstance(task.metadata, dict)
+            else {}
+        )
+        drone_has_cargo = bool(drone.get("cargo"))
+        productive_kinds = ("deliver", "load", "pickup", "scan")
+        reserve_charge_task = bool(
+            task is not None
+            and task_kind == "charge"
+            and (
+                drone_has_cargo
+                or bool(task_meta.get("critical", False))
+                or bool(task_meta.get("battery_blocked", False))
+                or bool(task_meta.get("cargo_reserve_failed", False))
+                or bool(task_meta.get("reserve_failed", False))
+            )
+        )
+        matching_safe = [
+            idx
+            for idx in safe_indices
+            if task is not None and candidate_matches_task(candidates[idx], task)
+        ]
+        if task is not None:
+            # Mission-chain task continuation: when the scheduler assigned a
+            # productive/safety task with safe matching candidates, follow it
+            # instead of letting the policy drift into another candidate kind.
+            if (
+                task_kind in ("deliver", "load", "pickup", "scan", "unload", "evade")
+                or reserve_charge_task
+            ) and matching_safe:
+                keep = set(matching_safe)
+                return [idx in keep for idx in range(len(candidates))]
+            # For staging/charge/idle tasks, never select an unscheduled
+            # productive mission candidate (prevents loading cargo for a
+            # chain the scheduler already rejected as reserve-infeasible).
+            if task_kind in ("idle", "reposition", "charge"):
+                allowed = [
+                    idx
+                    for idx in safe_indices
+                    if str(candidates[idx].kind) not in productive_kinds
+                ]
+                if allowed:
+                    safe_indices = allowed
         selected: set[int] = set()
         if task is not None:
             for idx in safe_indices:

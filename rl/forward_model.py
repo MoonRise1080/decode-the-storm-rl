@@ -350,6 +350,8 @@ class WorldPredictor:
         self._drones: list[dict[str, Any]] = []
         self._state: dict[str, Any] | None = None
         self._storm_cache: dict[int, list[dict[str, Any]]] = {}
+        self._storm_now_cache: list[dict[str, Any]] | None = None
+        self._wind_at_cache: dict[int, dict[str, float]] = {}
 
         if config is not None:
             self._load_config(config)
@@ -444,6 +446,8 @@ class WorldPredictor:
         self._orders = [dict(o) for o in state.get("orders", [])]
         self._drones = [dict(d) for d in state.get("drones", [])]
         self._storm_cache.clear()
+        self._storm_now_cache = None
+        self._wind_at_cache.clear()
 
     def _ingest_storms(self, storms: Sequence[dict[str, Any]]) -> None:
         for s in storms:
@@ -536,7 +540,10 @@ class WorldPredictor:
         if tick < self.tick:
             tick = self.tick
         if tick == self.tick:
-            return dict(self._current_wind)
+            return self._current_wind
+        cached = self._wind_at_cache.get(tick)
+        if cached is not None:
+            return cached
         best_tick = None
         best_val = None
         for entry_tick, vec in self._wind_schedule.items():
@@ -544,8 +551,11 @@ class WorldPredictor:
                 best_tick = entry_tick
                 best_val = vec
         if best_val is None:
-            return dict(self._current_wind)
-        return {"vx": best_val[0], "vy": best_val[1]}
+            result = self._current_wind
+        else:
+            result = {"vx": best_val[0], "vy": best_val[1]}
+        self._wind_at_cache[tick] = result
+        return result
 
     def _predicted_radius(
         self,
@@ -579,9 +589,12 @@ class WorldPredictor:
         """Predict storm states at `tick` (>= current tick)."""
         tick = max(int(tick), self.tick)
         if tick == self.tick:
-            return [dict(s) for s in self._storms.values()]
-        if tick in self._storm_cache:
-            return [dict(s) for s in self._storm_cache[tick]]
+            if self._storm_now_cache is None:
+                self._storm_now_cache = [dict(s) for s in self._storms.values()]
+            return self._storm_now_cache
+        cached = self._storm_cache.get(tick)
+        if cached is not None:
+            return cached
 
         sim: dict[str, dict[str, Any]] = {
             sid: dict(s) for sid, s in self._storms.items()
@@ -618,7 +631,7 @@ class WorldPredictor:
 
         result = [dict(s) for s in sim.values()]
         self._storm_cache[tick] = result
-        return [dict(s) for s in result]
+        return result
 
     def visible_nfzs_at(self, tick: int) -> list[dict[str, Any]]:
         """Predict NFZ observations visible at `tick` (WARNING or ACTIVE)."""
@@ -860,6 +873,7 @@ class WorldPredictor:
         tick: int | None = None,
         payload_weight: float | None = None,
         reserve_margin: float = 1.0,
+        reserve_energy_factor: float = 1.0,
         x: float | None = None,
         y: float | None = None,
         battery: float | None = None,
@@ -879,6 +893,7 @@ class WorldPredictor:
             predictor=self,
             payload_weight=payload_weight,
             reserve_margin=reserve_margin,
+            reserve_energy_factor=reserve_energy_factor,
         )
 
     def simulate_route(
@@ -893,6 +908,7 @@ class WorldPredictor:
         payload_weight: float | None = None,
         require_reserve: bool = True,
         reserve_margin: float = 1.0,
+        reserve_energy_factor: float = 1.0,
         reserve_every_tick: bool = True,
         reserve_sample_count: int = 5,
     ) -> dict[str, Any]:
@@ -908,6 +924,7 @@ class WorldPredictor:
             payload_weight=payload_weight,
             require_reserve=require_reserve,
             reserve_margin=reserve_margin,
+            reserve_energy_factor=reserve_energy_factor,
             reserve_every_tick=reserve_every_tick,
             reserve_sample_count=reserve_sample_count,
         )
@@ -1073,13 +1090,15 @@ def evaluate_safe_pads(
     predictor: WorldPredictor,
     payload_weight: float | None = None,
     reserve_margin: float = 1.0,
+    reserve_energy_factor: float = 1.0,
     sample_count: int = 5,
 ) -> dict[str, Any]:
     """Evaluate all hubs as safe-pad reserve targets from current state.
 
     A hub is a viable reserve pad if direct predicted travel does not cross a
-    visible NFZ and the battery covers estimated route energy + margin.
-    Preference ranks storm-free hubs, then powered hubs, then energy/time.
+    visible NFZ and the battery covers estimated route energy multiplied by
+    `reserve_energy_factor` plus `reserve_margin`. Preference ranks storm-free
+    hubs, then powered hubs, then energy/time.
     """
     x = float(drone["x"])
     y = float(drone["y"])
@@ -1131,10 +1150,11 @@ def evaluate_safe_pads(
         power = predictor.hub_power_at(hub_id, arrival_tick)
         powered = power.get("power_status", "ONLINE") != "OUTAGE"
         within_horizon = t + int(eta) <= max_ticks
+        required_energy = float(energy) * max(0.0, float(reserve_energy_factor))
         reachable = bool(
             within_horizon
             and not hub_nfz_unsafe
-            and battery >= energy + float(reserve_margin)
+            and battery + 1e-9 >= required_energy + float(reserve_margin)
         )
         options.append(
             {
@@ -1143,9 +1163,10 @@ def evaluate_safe_pads(
                 "y": hy,
                 "reachable": reachable,
                 "energy": float(energy),
+                "required_energy": float(required_energy),
                 "eta": int(eta),
                 "available_battery": float(battery),
-                "reserve_margin": float(battery - energy),
+                "reserve_margin": float(battery - required_energy),
                 "storm_covered": bool(storm_covered),
                 "storm_exposure_frac": storm_exposure_frac,
                 "powered": bool(powered),
@@ -1190,6 +1211,7 @@ def simulate_route(
     payload_weight: float | None = None,
     require_reserve: bool = True,
     reserve_margin: float = 1.0,
+    reserve_energy_factor: float = 1.0,
     reserve_every_tick: bool = True,
     reserve_sample_count: int = 5,
 ) -> dict[str, Any]:
@@ -1271,6 +1293,7 @@ def simulate_route(
             predictor=predictor,
             payload_weight=payload_weight,
             reserve_margin=reserve_margin,
+            reserve_energy_factor=reserve_energy_factor,
             sample_count=reserve_sample_count,
         )
         last_pad_check = pad_info

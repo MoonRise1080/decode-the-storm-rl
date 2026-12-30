@@ -1962,10 +1962,13 @@ def extract_candidate_features(
     drone: dict[str, Any],
     candidate: Candidate,
     task: TaskAssignment | None = None,
+    *,
+    _memo: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """Extract the fixed-size candidate feature vector (+ optional task features)."""
     state = state or {}
     drone = drone or {}
+    memo = _memo if _memo is not None else {}
     map_size = _map_size(state)
     map_diag = _map_diag(map_size)
     max_ticks = _max_ticks(state)
@@ -2064,81 +2067,180 @@ def extract_candidate_features(
 
     # V2: storm/surge route exposure, reserve/alternate pads, NFZ route
     # signals, post-recon payload fit, and heavy-role context.
-    storms = list(state.get("storms") or [])
-    visible_nfzs = list(state.get("no_fly_zones") or [])
-    active_nfz_list = [
-        z
-        for z in visible_nfzs
-        if str(z.get("status", "ACTIVE")).upper() == "ACTIVE"
-    ]
-    warning_nfz_list = [
-        z
-        for z in visible_nfzs
-        if str(z.get("status", "ACTIVE")).upper() == "WARNING"
-    ]
-    hubs = list(state.get("hubs") or [])
-    orders_by_id = {
-        str(o.get("id", "")): o for o in list(state.get("orders") or [])
-    }
+    shared = memo.get("shared")
+    if shared is None:
+        storms = list(state.get("storms") or [])
+        visible_nfzs = list(state.get("no_fly_zones") or [])
+        active_nfz_list = [
+            z
+            for z in visible_nfzs
+            if str(z.get("status", "ACTIVE")).upper() == "ACTIVE"
+        ]
+        warning_nfz_list = [
+            z
+            for z in visible_nfzs
+            if str(z.get("status", "ACTIVE")).upper() == "WARNING"
+        ]
+        hubs = list(state.get("hubs") or [])
+        orders_by_id = {
+            str(o.get("id", "")): o for o in list(state.get("orders") or [])
+        }
+        current_storm_circles = _storm_circles(storms, surge=False)
+        surge_circles = _storm_circles(storms, surge=True)
+        visible_nfz_circles = [
+            {
+                "x": _f(z.get("x", 0.0)),
+                "y": _f(z.get("y", 0.0)),
+                "radius": max(0.0, _f(z.get("radius", 0.0))),
+            }
+            for z in visible_nfzs
+        ]
+        active_nfz_circles = [
+            {
+                "x": _f(z.get("x", 0.0)),
+                "y": _f(z.get("y", 0.0)),
+                "radius": max(0.0, _f(z.get("radius", 0.0))),
+            }
+            for z in active_nfz_list
+        ]
+        warning_nfz_circles = [
+            {
+                "x": _f(z.get("x", 0.0)),
+                "y": _f(z.get("y", 0.0)),
+                "radius": max(0.0, _f(z.get("radius", 0.0))),
+            }
+            for z in warning_nfz_list
+        ]
+        shared = {
+            "storms": storms,
+            "visible_nfzs": visible_nfzs,
+            "active_nfz_list": active_nfz_list,
+            "warning_nfz_list": warning_nfz_list,
+            "hubs": hubs,
+            "orders_by_id": orders_by_id,
+            "current_storm_circles": current_storm_circles,
+            "surge_circles": surge_circles,
+            "visible_nfz_circles": visible_nfz_circles,
+            "active_nfz_circles": active_nfz_circles,
+            "warning_nfz_circles": warning_nfz_circles,
+            "safe_hub_list": _safe_hubs(hubs, storms, visible_nfzs),
+        }
+        memo["shared"] = shared
+    storms = shared["storms"]
+    visible_nfzs = shared["visible_nfzs"]
+    active_nfz_list = shared["active_nfz_list"]
+    warning_nfz_list = shared["warning_nfz_list"]
+    hubs = shared["hubs"]
+    orders_by_id = shared["orders_by_id"]
+    current_storm_circles = shared["current_storm_circles"]
+    surge_circles = shared["surge_circles"]
+    visible_nfz_circles = shared["visible_nfz_circles"]
+    active_nfz_circles = shared["active_nfz_circles"]
+    warning_nfz_circles = shared["warning_nfz_circles"]
+    safe_hub_list = shared["safe_hub_list"]
     if point is not None:
         tx, ty = point
     else:
         tx, ty = dx, dy
-    current_storm_circles = _storm_circles(storms, surge=False)
-    surge_circles = _storm_circles(storms, surge=True)
-    visible_nfz_circles = [
-        {
-            "x": _f(z.get("x", 0.0)),
-            "y": _f(z.get("y", 0.0)),
-            "radius": max(0.0, _f(z.get("radius", 0.0))),
-        }
-        for z in visible_nfzs
-    ]
-    active_nfz_circles = [
-        {
-            "x": _f(z.get("x", 0.0)),
-            "y": _f(z.get("y", 0.0)),
-            "radius": max(0.0, _f(z.get("radius", 0.0))),
-        }
-        for z in active_nfz_list
-    ]
-    warning_nfz_circles = [
-        {
-            "x": _f(z.get("x", 0.0)),
-            "y": _f(z.get("y", 0.0)),
-            "radius": max(0.0, _f(z.get("radius", 0.0))),
-        }
-        for z in warning_nfz_list
-    ]
-    route_storm_exposure = _segment_exposure_fraction(
-        dx, dy, tx, ty, current_storm_circles
-    )
-    route_surge_exposure = _segment_exposure_fraction(
-        dx, dy, tx, ty, surge_circles
-    )
-    route_storm_crossing = _segment_intersects_circles(
-        dx, dy, tx, ty, current_storm_circles
-    )
-    route_surge_crossing = _segment_intersects_circles(
-        dx, dy, tx, ty, surge_circles
-    )
-    route_surge_increment = max(
-        0.0, route_surge_exposure - route_storm_exposure
-    )
-    target_in_storm = any(
-        math.hypot(tx - c["x"], ty - c["y"]) <= c["radius"]
-        for c in current_storm_circles
-    )
-    target_in_surge_envelope = any(
-        math.hypot(tx - c["x"], ty - c["y"]) <= c["radius"]
-        for c in surge_circles
-    )
-    route_storm_clearance = _segment_circle_clearance(
-        dx, dy, tx, ty, current_storm_circles, map_diag
-    )
-    route_surge_clearance = _segment_circle_clearance(
-        dx, dy, tx, ty, surge_circles, map_diag
-    )
+    route_key = (float(tx), float(ty))
+    route_cache = memo.setdefault("route_cache", {})
+    route_info = route_cache.get(route_key)
+    if route_info is None:
+        route_storm_exposure = _segment_exposure_fraction(
+            dx, dy, tx, ty, current_storm_circles
+        )
+        route_surge_exposure = _segment_exposure_fraction(
+            dx, dy, tx, ty, surge_circles
+        )
+        route_storm_crossing = _segment_intersects_circles(
+            dx, dy, tx, ty, current_storm_circles
+        )
+        route_surge_crossing = _segment_intersects_circles(
+            dx, dy, tx, ty, surge_circles
+        )
+        route_surge_increment = max(
+            0.0, route_surge_exposure - route_storm_exposure
+        )
+        target_in_storm = any(
+            math.hypot(tx - c["x"], ty - c["y"]) <= c["radius"]
+            for c in current_storm_circles
+        )
+        target_in_surge_envelope = any(
+            math.hypot(tx - c["x"], ty - c["y"]) <= c["radius"]
+            for c in surge_circles
+        )
+        route_storm_clearance = _segment_circle_clearance(
+            dx, dy, tx, ty, current_storm_circles, map_diag
+        )
+        route_surge_clearance = _segment_circle_clearance(
+            dx, dy, tx, ty, surge_circles, map_diag
+        )
+        route_nfz_blocked = _segment_intersects_circles(
+            dx, dy, tx, ty, visible_nfz_circles
+        )
+        route_active_nfz_blocked = _segment_intersects_circles(
+            dx, dy, tx, ty, active_nfz_circles
+        )
+        route_warning_nfz_blocked = _segment_intersects_circles(
+            dx, dy, tx, ty, warning_nfz_circles
+        )
+        route_nfz_clearance = _segment_circle_clearance(
+            dx, dy, tx, ty, visible_nfz_circles, map_diag
+        )
+        crossed_warning_times: list[float] = []
+        for zone in warning_nfz_list:
+            if segment_intersects_circle(
+                dx,
+                dy,
+                tx,
+                ty,
+                _f(zone.get("x", 0.0)),
+                _f(zone.get("y", 0.0)),
+                max(0.0, _f(zone.get("radius", 0.0))),
+            ):
+                start_tick = _f(zone.get("start_tick", tick), float(tick))
+                crossed_warning_times.append(
+                    clamp01(
+                        max(0.0, start_tick - float(tick))
+                        / NFZ_WARNING_TICKS_NORM
+                    )
+                )
+        crossed_nfz_time_to_activation = (
+            min(crossed_warning_times) if crossed_warning_times else 0.0
+        )
+        route_info = (
+            route_storm_exposure,
+            route_surge_exposure,
+            route_storm_crossing,
+            route_surge_crossing,
+            route_surge_increment,
+            target_in_storm,
+            target_in_surge_envelope,
+            route_storm_clearance,
+            route_surge_clearance,
+            route_nfz_blocked,
+            route_active_nfz_blocked,
+            route_warning_nfz_blocked,
+            route_nfz_clearance,
+            crossed_nfz_time_to_activation,
+        )
+        route_cache[route_key] = route_info
+    (
+        route_storm_exposure,
+        route_surge_exposure,
+        route_storm_crossing,
+        route_surge_crossing,
+        route_surge_increment,
+        target_in_storm,
+        target_in_surge_envelope,
+        route_storm_clearance,
+        route_surge_clearance,
+        route_nfz_blocked,
+        route_active_nfz_blocked,
+        route_warning_nfz_blocked,
+        route_nfz_clearance,
+        crossed_nfz_time_to_activation,
+    ) = route_info
 
     drone_class = str(drone.get("drone_class", "")).upper()
     battery = _f(drone.get("battery", 0.0))
@@ -2163,32 +2265,53 @@ def extract_candidate_features(
         payload_after = payload_before
 
     meta_drain = max(0.0, _metadata_number(meta, "predicted_drain"))
-    if action_type == "MOVE" and point is not None:
-        out_energy = _direct_route_energy(
+    out_cache = memo.setdefault("out_energy_cache", {})
+    out_key = (
+        kind,
+        action_type,
+        float(tx),
+        float(ty),
+        round(payload_before, 4),
+        candidate.eta_ticks,
+    )
+    if out_key in out_cache:
+        out_energy = out_cache[out_key]
+    else:
+        if action_type == "MOVE" and point is not None:
+            out_energy = _direct_route_energy(
+                drone,
+                dx,
+                dy,
+                tx,
+                ty,
+                payload_before,
+                storms,
+                active_nfz_list,
+                steps_hint=candidate.eta_ticks,
+            )
+        else:
+            out_energy = max(0.0, meta_drain)
+        out_cache[out_key] = out_energy
+    battery_after_out = battery - out_energy
+    target_safe_hubs = safe_hub_list if safe_hub_list else hubs
+    hub_route_cache = memo.setdefault("hub_route_cache", {})
+    hub_route_key = (
+        float(tx),
+        float(ty),
+        round(payload_after, 4),
+    )
+    return_options = hub_route_cache.get(hub_route_key)
+    if return_options is None:
+        return_options = _hub_route_energy(
             drone,
-            dx,
-            dy,
             tx,
             ty,
-            payload_before,
+            payload_after,
+            target_safe_hubs,
             storms,
             active_nfz_list,
-            steps_hint=candidate.eta_ticks,
         )
-    else:
-        out_energy = max(0.0, meta_drain)
-    battery_after_out = battery - out_energy
-    safe_hub_list = _safe_hubs(hubs, storms, visible_nfzs)
-    target_safe_hubs = safe_hub_list if safe_hub_list else hubs
-    return_options = _hub_route_energy(
-        drone,
-        tx,
-        ty,
-        payload_after,
-        target_safe_hubs,
-        storms,
-        active_nfz_list,
-    )
+        hub_route_cache[hub_route_key] = return_options
     return_energy = (
         min(cost for cost, _dist, _hub in return_options)
         if return_options
@@ -2219,39 +2342,6 @@ def extract_candidate_features(
     )
     alternate_safe_hub_available = reachable_safe_count >= 2
 
-    route_nfz_blocked = _segment_intersects_circles(
-        dx, dy, tx, ty, visible_nfz_circles
-    )
-    route_active_nfz_blocked = _segment_intersects_circles(
-        dx, dy, tx, ty, active_nfz_circles
-    )
-    route_warning_nfz_blocked = _segment_intersects_circles(
-        dx, dy, tx, ty, warning_nfz_circles
-    )
-    route_nfz_clearance = _segment_circle_clearance(
-        dx, dy, tx, ty, visible_nfz_circles, map_diag
-    )
-    crossed_warning_times: list[float] = []
-    for zone in warning_nfz_list:
-        if segment_intersects_circle(
-            dx,
-            dy,
-            tx,
-            ty,
-            _f(zone.get("x", 0.0)),
-            _f(zone.get("y", 0.0)),
-            max(0.0, _f(zone.get("radius", 0.0))),
-        ):
-            start_tick = _f(zone.get("start_tick", tick), float(tick))
-            crossed_warning_times.append(
-                clamp01(
-                    max(0.0, start_tick - float(tick))
-                    / NFZ_WARNING_TICKS_NORM
-                )
-            )
-    crossed_nfz_time_to_activation = (
-        min(crossed_warning_times) if crossed_warning_times else 0.0
-    )
     route_progress_frac = clamp01(
         _metadata_number(meta, "route_progress_frac", 0.0)
     )
@@ -2480,8 +2570,11 @@ def extract_candidate_matrix(
     task: TaskAssignment | None = None,
 ) -> np.ndarray:
     """Extract candidate features as a `(n_candidates, CANDIDATE_DIM)` array."""
+    memo: dict[str, Any] = {}
     rows = [
-        extract_candidate_features(state, drone, candidate, task)
+        extract_candidate_features(
+            state, drone, candidate, task, _memo=memo
+        )
         for candidate in candidates
     ]
     if not rows:

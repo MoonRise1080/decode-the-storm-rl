@@ -79,11 +79,11 @@ class TestEval(unittest.TestCase):
         scores = {
             r["scenario_id"]: r["score"] for r in summary["results"]
         }
-        self.assertAlmostEqual(scores["pub_01_valley_ops"], 347.52)
-        self.assertAlmostEqual(scores["pub_02_gale_corridor"], 330.09)
-        self.assertAlmostEqual(scores["pub_03_cold_chain_surge"], 415.84)
-        self.assertAlmostEqual(scores["pub_04_frontier_relay"], 357.84)
-        self.assertAlmostEqual(summary["aggregate"]["final_score"], 353.00)
+        self.assertAlmostEqual(scores["pub_01_valley_ops"], 519.28)
+        self.assertAlmostEqual(scores["pub_02_gale_corridor"], 455.77)
+        self.assertAlmostEqual(scores["pub_03_cold_chain_surge"], 453.08)
+        self.assertAlmostEqual(scores["pub_04_frontier_relay"], 286.00)
+        self.assertAlmostEqual(summary["aggregate"]["final_score"], 385.77)
         self.assertTrue(summary["aggregate"]["runtime_limits_ok"])
 
     def test_runtime_dependency_audit(self) -> None:
@@ -126,7 +126,7 @@ class TestEval(unittest.TestCase):
             data = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertIn("results", data)
             self.assertAlmostEqual(
-                data["aggregate"]["final_score"], 353.00, places=2
+                data["aggregate"]["final_score"], 385.77, places=2
             )
             self.assertTrue(data["runtime_audit"]["ok"])
             md = md_path.read_text(encoding="utf-8")
