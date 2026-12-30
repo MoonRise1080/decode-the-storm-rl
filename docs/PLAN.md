@@ -106,7 +106,7 @@ User-confirmed v2 direction (2026-12-30). **Primary objective: zero crashes.** S
   - Soft guarantee: include at least one `HEAVY` whenever a valid heavy-inclusive draft fits budget/max fleet size (public maps included), while remaining adaptive to config features and valid fallback.
   - Policy training/evaluation must include mixed and heavy-heavy draft compositions so the policy learns to use HEAVY drones efficiently; no scout/runner bias.
 - **V2 development order (confirmed):**
-  1. Retrain v2 feature/policy weights first (**WP-19**).
+  1. Retrain v2 feature/policy weights first (**WP-19**). Initial v2 PPO training budget (confirmed): **125 iterations × 4 PPO epochs** (`--iterations 125 --ppo-epochs 4`), trained from fresh initialization because the v2 feature schema is incompatible with v1 checkpoints.
   2. Implement storm-aware route simulation and motion planner v2 with NFZ forward routing (**WP-20**).
   3. Implement mission scheduler v2: storm crossing, recon continuation, no-panic abort, payload/heavy assignment (**WP-21**).
   4. Implement adaptive recruiter v2 with heavy soft guarantee (**WP-22**).

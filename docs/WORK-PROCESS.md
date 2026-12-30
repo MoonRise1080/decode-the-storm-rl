@@ -273,10 +273,10 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
   - Define v2 feature schema/version (`FEATURE_VERSION = 3` or explicit v2 metadata): include storm/surge route exposure expectations, reserve/alternate-pad reachability, NFZ route-progress signals, recon post-scan pickup/payload-fit context, and heavy payload/role information needed by later planner/scheduler work.
   - Keep runtime weight loader backward-incompatible safely (v1 archived; incompatible weights fall back to heuristic only if explicitly absent/corrupt).
   - Update training curriculum/domain randomization for storm-over-hub/pad, storm-crossing missions, mid-route NFZ warnings, recon-followed pickups, and mixed/heavy fleet drafts; keep exact official reward alignment and annealed shaping only (no reward for storm avoidance or heavy purchase by itself).
-  - Run initial v2 PPO training on randomized maps; export candidate v2 weights, checkpoint, and metrics; compare determinism/finite metrics and baseline behavior.
+  - Run initial v2 PPO training on randomized maps with the confirmed v2 training budget: **125 iterations × 4 PPO epochs** (`--iterations 125 --ppo-epochs 4`), from fresh initialization (v2 feature schema is incompatible with v1 checkpoints); export candidate v2 weights, checkpoint, and metrics; compare determinism/finite metrics and baseline behavior.
   - Add tests for v2 feature dimensions/version/metadata, training smoke, and weight compatibility.
 - **Deliverables:** updated `rl/features.py`/training config, archived v1 weights, candidate v2 weights/checkpoints/logs, tests.
-- **Acceptance:** v2 weights load and run deterministically with recorded public/validation evaluation, CPU limits respected, training reproducible; v1 remains preserved.
+- **Acceptance:** v2 weights load and run deterministically with recorded public/validation evaluation, CPU limits respected, training reproducible; v1 remains preserved; initial v2 training runs 125 iterations × 4 PPO epochs.
 - **Handoff:** document feature additions, training config, artifacts, and initial results in `PROGRESS.md`; pass schema/weights to WP-20.
 
 ### WP-20 — Storm-aware route simulator and motion planner v2
