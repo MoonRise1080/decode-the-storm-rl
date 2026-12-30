@@ -589,3 +589,43 @@
   - Edge test blackout assertion updated to policy-agnostic safe diversion + recharge check; no production controller/planner behavior changed in WP-19.
   - No VCS actions performed.
 - **Handoff:** v2 feature schema (`feature_version=3`, `feature_schema="v2"`, dims 82/57/92), metadata hooks for route progress/NFZ detour/tangent side/forward progress and post-scan pickup context, targeted v2 scenario stress suite, and training draft sampler are ready for WP-20. Next WP: **WP-20 — Storm-aware route simulator and motion planner v2**.
+
+## WP-20 — Storm-aware route simulator and motion planner v2
+- **Status:** DONE
+- **Date:** 2026-12-31
+- **Files modified:** `rl/forward_model.py`, `rl/motion_planner.py`, `rl/controller.py`, `rl/train.py`, `tests/test_forward_model.py`, `tests/test_motion_planner.py`, `tests/test_eval.py`, `AGENT.md`, `docs/PROGRESS.md`. `README.md` not modified (user rule).
+- **Implemented route simulator (`rl/forward_model.py`):**
+  - `estimate_direct_route(...)`: conservative state/predictor-only direct energy/time estimate using predicted wind/speed, storm/surge sampled exposure (`0.55x` speed / `2.4x` drain), 5% energy safety factor, and NFZ detour energy penalty rather than hard blocking.
+  - `evaluate_safe_pads(...)`: evaluates each known hub as reserve target; ranks storm-free then powered hubs, tracks energy/eta/reserve margin/storm exposure/NFZ safety, `reserve_feasible`, `alternate_pad_reachable`, reachable hub IDs. Safe pad reservation excludes hubs inside visible warning/active NFZs.
+  - `simulate_route(...)` + `WorldPredictor.simulate_route`: multi-tick repeated-MOVE waypoint simulation using `predictor.predict_move` per tick (predicted wind/storm drift/surge/NFZ, strict drain-before-dock), records per-tick path/actions for exact engine replay, strict **per-tick safe-pad reserve check** (including arrival tick), `reserve_failed_tick`, `min_reserve_margin`, safe/alternate pad flags. `WorldPredictor.hubs` property, `estimate_direct_route`, `evaluate_safe_pads` wrappers added.
+- **Implemented motion planner v2 (`rl/motion_planner.py`):**
+  - `MotionConfig`: `storm_penalty` retained default 0.0 (no artificial hard storm penalty); added `route_time_weight=1.0`, `route_energy_weight=0.2`, `route_reserve_weight=0.25`, `route_stop_radius=8.0`, reserve margin/sample count, replan interval 16, target tolerance 2.0, max candidates 4.
+  - Mission-aware route selection: direct route + NFZ-detour + storm-detour candidates evaluated by full `simulate_route` (physical ticks + battery drain + reserve risk); storms are soft physical hazards (crossing allowed when feasible/cheaper); NFZ hard-avoided using deterministic visibility graph around inflated visible NFZ circles (ring/tangent vertices + Dijkstra), persistent per-drone route waypoints/progress/hysteresis in `MotionPlanner._routes`.
+  - Mid-route NFZ warning/activation changes hazard signature and replans forward from current position (visibility graph tangent route); no backtracking to pickup/origin; local one-step step uses wind compensation + hard NFZ rejection/escape.
+  - Safe-pad fallback: `select_move`/`plan_move` fall back to best reachable safe pad when target route infeasible; `expand_candidate` never emits raw unsafe MOVE on infeasible route (planner fallback then IDLE last resort); `choose_charge_hub` ranks safe/reachable powered hubs.
+  - WP-19 metadata hooks: `route_metadata` and `annotate_candidate_metadata` populate `route_progress_frac`, `nfz_detour_active`, `nfz_tangent_side`, `route_forward_progress_frac` on MOVE candidates; wired into `rl/controller.py` before policy features and `rl/train.py` collector for train/runtime parity.
+  - Tests added (11): route simulation matches engine short rollouts; per-tick reserve + alternate pad; expanding surge exposure; storm-over-hub mission leave/pickup/cross/alternate pad; en-route storm continue/divert; expanding surge planner detour; mid-route NFZ forward correction/no backtrack; storm+NFZ combination; storm crossing allowed when feasible/better; expand_candidate safe-pad fallback; route metadata hooks populated.
+- **Controller reserve safety guard (`rl/controller.py` `policy_candidate_mask`):**
+  - Reserve accounting now uses **payload after the candidate action** (delivering one cargo order no longer assumes zero remaining payload; load/pickup adds batch; unload subtracts cargo).
+  - NFZ-safe hub filtering (`visible_nfzs_at(tick)`), reserve-to-safe-pad energy with `POLICY_ENERGY_SAFETY_FACTOR=1.25` and scaled margin `min(20.0, max(6.0, 0.20*max_battery))` (scout 17, runner/heavy 20), single nearest reachable safe pad (alternate-pad filter experiment was zero-crash but too conservative and reduced public Final to ~264, so this scaled-margin single-safe-hub version was chosen).
+  - This eliminated the remaining validation crash/stranding (`gen_900003` D06/D07 legacy scheduler/policy missions after NFZ appears over H3) and also kept edge blackout diversion test passing.
+- **Runtime evaluation (v2 initial WP-19 weights + WP-20 planner/guard):**
+  - `venv/bin/python -m rl.eval --public --strict-runtime --determinism`:
+    - pub_01 359.17 (39/145, Cr 0), pub_02 403.50 (59/155, Cr 0), pub_03 428.07 (63/160, Cr 0), pub_04 235.60 (16/145, Cr 0); all Safety 125.0, NFZ 0, Invalid 0.
+    - Aggregate: **Final 320.29 (Avg 356.58, Min 235.60)**; CPU 1723-3169 ms/scenario, max wall 14.8-34.0 ms; runtime limits OK, deterministic OK, runtime audit PASS.
+  - `venv/bin/python -m rl.eval --validation --strict-runtime --determinism` (16 fixed seeds):
+    - scores `[289.37, 322.98, 317.73, 283.09, 300.59, 349.22, 320.08, 295.99, 286.53, 244.15, 373.89, 247.25, 200.87, 286.79, 241.49, 280.89]`; deliveries `[36,46,38,33,35,44,36,32,29,19,41,27,16,27,27,39]`.
+    - **All 16 Safety 125.0; zero crashes, zero NFZ, zero invalid**; CPU 1719-2909 ms, max wall 11.7-43.6 ms; runtime limits OK, deterministic OK, runtime audit PASS.
+    - Aggregate: **Final 263.30 (Avg 290.06, Min 200.87)**.
+  - `venv/bin/python -m rl.eval --v2-stress --strict-runtime --determinism` (8 fixed stress seeds):
+    - scores `[294.94, 314.26, 291.40, 321.53, 218.90, 347.94, 288.27, 260.67]`; deliveries `[29,39,39,32,16,39,33,27]`; all Safety 125.0, zero crashes/NFZ/invalid; CPU 1449-2570 ms, max wall 9.9-24.3 ms; limits OK, deterministic OK, audit PASS.
+    - Aggregate: **Final 270.24 (Avg 292.24, Min 218.90)**.
+  - Heuristic baseline with WP-20 planner (policy path patched missing): public pub_01 347.52, pub_02 330.09, pub_03 415.84, pub_04 357.84 → Final 353.00 (tests/test_eval updated).
+- **Tests/checks:**
+  - `venv/bin/python -m unittest discover -s tests -p "test_*.py"` -> **127 tests OK** (~11.8 s).
+  - `python3 -m py_compile bot.py rl/forward_model.py rl/motion_planner.py rl/controller.py rl/train.py rl/features.py tests/test_forward_model.py tests/test_motion_planner.py tests/test_eval.py` -> passes.
+- **Decisions/known limitations:**
+  - Storm crossing is allowed only as a feasible physical route (cost time + energy + reserve; no artificial storm penalty/blocking). NFZ warning & active zones remain hard-avoided warning/active via visibility graph and local NFZ checks; zero violations on all suites.
+  - Strict per-tick safe-pad reserve + conservative controller guard reduced score vs pre-guard WP-20 evaluation (public Final 359.14 → 320.29; validation 279.01 → 263.30; stress 303.42 → 270.24) and runtime policy is below heuristic fallback public 353.00; this is accepted for WP-20's zero-crash acceptance and expected to be recovered by WP-21 mission scheduling and WP-23 policy alignment retrain.
+  - No runtime dependency violations (stdlib + NumPy + `skyfleet` only); no scenario JSON reads; deterministic across repeated runs; CPU init ~4.8 ms and per-scenario total ≤3.2 s (limits 5,000 ms / 30,000 ms / 2,000 ms wall).
+- **Handoff:** route API (`simulate_route`, `estimate_direct_route`, `evaluate_safe_pads`, `MotionPlanner.evaluate_route/plan_move/route_metadata/annotate_candidate_metadata`) and metadata hook wiring ready for WP-21 scheduler mission chains/recon continuation. Next WP: **WP-21 — Mission scheduler v2 and recon continuation**.

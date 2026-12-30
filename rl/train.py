@@ -774,6 +774,9 @@ class RolloutCollector:
                 policy_mask = controller.policy_candidate_mask(
                     obs, drone, candidates, mask, task=task
                 )
+                controller.planner.annotate_candidate_metadata(
+                    candidates, drone, obs, predictor, task
+                )
                 candidate_features = extract_candidate_matrix(
                     obs, drone, candidates, task
                 )
