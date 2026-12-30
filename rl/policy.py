@@ -32,6 +32,7 @@ import numpy as np
 from .features import (
     CANDIDATE_DIM,
     DRONE_DIM,
+    FEATURE_SCHEMA,
     FEATURE_VERSION,
     GLOBAL_DIM,
     DecisionFeatures,
@@ -121,6 +122,7 @@ def build_policy_metadata(
         "format_version": POLICY_FORMAT_VERSION,
         "arch": POLICY_ARCH,
         "feature_version": FEATURE_VERSION,
+        "feature_schema": FEATURE_SCHEMA,
         "global_dim": GLOBAL_DIM,
         "drone_dim": DRONE_DIM,
         "candidate_dim": CANDIDATE_DIM,
@@ -157,6 +159,14 @@ def _config_from_metadata(metadata: dict[str, Any]) -> PolicyConfig:
         raise ValueError(
             f"Incompatible feature_version {metadata.get('feature_version')!r}; "
             f"expected {FEATURE_VERSION}."
+        )
+    if (
+        "feature_schema" in metadata
+        and metadata.get("feature_schema") != FEATURE_SCHEMA
+    ):
+        raise ValueError(
+            f"Incompatible feature_schema {metadata.get('feature_schema')!r}; "
+            f"expected {FEATURE_SCHEMA!r}."
         )
     expected_dims = {
         "global_dim": GLOBAL_DIM,

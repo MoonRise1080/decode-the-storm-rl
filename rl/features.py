@@ -8,9 +8,21 @@ Architecture role:
 - `extract_decision_features(...)` bundles global, drone, variable-count
   candidate matrix, and boolean mask into `DecisionFeatures`.
 
-All normalization uses fixed scales (map size, max ticks, fleet/hub/order caps)
-or bounded ratios, so feature dimensions and scales do not depend on map size or
-order counts. Runtime dependencies: Python stdlib + NumPy + `skyfleet.helpers`.
+Schema v2 (`FEATURE_VERSION = 3`) appends V2 feature blocks after the v1 layout:
+- Storm/surge expected route exposure, storm-over-hub/pad coverage, surge
+  growth, and clearance from hubs/drones/routes.
+- Safe/alternate-pad reachability and conservative reserve margins from
+  state-only direct-route energy estimates.
+- NFZ route blocking (active vs warning), warning activation timing, forward
+  progress/detour metadata hooks (`route_progress_frac`, `nfz_detour_active`,
+  `nfz_tangent_side`, `route_forward_progress_frac`).
+- Recon post-scan pickup feasibility/payload-fit context and heavy order/role
+  payload-fit signals.
+All new values are bounded and deterministic; metadata hooks default to zero
+until planner/scheduler v2 (WP-20/21) populates them. All normalization uses
+fixed scales (map size, max ticks, fleet/hub/order caps) or bounded ratios, so
+feature dimensions and scales do not depend on map size or order counts.
+Runtime dependencies: Python stdlib + NumPy + `skyfleet.helpers`.
 Never reads scenario JSON files; uses only `config`/`state` derived objects.
 """
 
@@ -22,13 +34,25 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from skyfleet.helpers import DRONE_SPECS, distance
+from skyfleet.helpers import (
+    DIST_DRAIN_COEFF,
+    DRONE_SPECS,
+    HUB_DOCK_RADIUS,
+    NFZ_EXTRA_DRAIN,
+    STORM_BATTERY_MULT,
+    STORM_SPEED_MULT,
+    STORM_WIND_COUPLING,
+    WEIGHT_DRAIN_COEFF,
+    distance,
+    segment_intersects_circle,
+)
 
 from .forward_model import freshness_at
 from .types import Candidate, TaskAssignment
 from .utils import clamp, clamp01, find_dock_hub
 
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3
+FEATURE_SCHEMA = "v2"
 
 DRONE_CLASSES = ("SCOUT", "RUNNER", "HEAVY")
 PRIORITY_WEIGHTS = {"STANDARD": 1.0, "URGENT": 2.0, "CRITICAL": 4.0}
@@ -70,6 +94,41 @@ BATCH_WEIGHT_NORM = 16.0
 CARGO_COUNT_NORM = 4.0
 HIDDEN_ORDER_NORM = 10.0
 PENDING_VALUE_SAT = 5.0
+NFZ_WARNING_TICKS_NORM = 15.0
+HEAVY_ORDER_WEIGHT_THRESHOLD = float(DRONE_SPECS["RUNNER"]["max_payload"])
+SCOUT_ORDER_WEIGHT_THRESHOLD = float(DRONE_SPECS["SCOUT"]["max_payload"])
+AVAILABLE_HEAVY_WEIGHT_NORM = 100.0
+RESERVE_MARGIN_FRACTION = 0.08
+
+GLOBAL_V2_FEATURE_NAMES: tuple[str, ...] = (
+    "storm_surge_growth_frac",
+    "storm_covering_hub_frac",
+    "storm_surge_covering_hub_frac",
+    "storm_min_hub_clearance_frac",
+    "storm_surge_min_hub_clearance_frac",
+    "storm_max_speed_norm",
+    "storm_in_surge_envelope_frac",
+    "safe_hub_count_frac",
+    "powered_safe_hub_frac",
+    "fleet_safe_hub_reachable_frac",
+    "fleet_alternate_safe_hub_reachable_frac",
+    "fleet_mean_safe_reserve_ratio",
+    "fleet_min_safe_reserve_ratio",
+    "nfz_min_warning_time_frac",
+    "nfz_min_active_end_frac",
+    "nfz_min_warning_clearance_frac",
+    "nfz_visible_in_frac",
+    "available_light_order_frac",
+    "available_medium_order_frac",
+    "available_heavy_order_frac",
+    "available_heavy_weight_frac",
+    "available_mean_weight_frac",
+    "available_fit_any_drone_frac",
+    "recon_zone_min_hub_dist_frac",
+    "heavy_fleet_payload_share",
+    "heavy_cargo_weight_share",
+    "heavy_available_weight_to_capacity_sat",
+)
 
 GLOBAL_FEATURE_NAMES: tuple[str, ...] = (
     "progress_frac",
@@ -127,6 +186,27 @@ GLOBAL_FEATURE_NAMES: tuple[str, ...] = (
     "recon_zone_count_frac",
     "recon_hidden_orders_frac",
     "recon_min_expiry_frac",
+) + GLOBAL_V2_FEATURE_NAMES
+
+DRONE_V2_FEATURE_NAMES: tuple[str, ...] = (
+    "in_surge_envelope",
+    "nearest_surge_clearance_frac",
+    "nearest_safe_hub_dx_frac",
+    "nearest_safe_hub_dy_frac",
+    "nearest_safe_hub_dist_frac",
+    "nearest_powered_safe_hub_dist_frac",
+    "safe_hub_count_frac",
+    "in_safe_hub",
+    "safe_hub_reachable",
+    "alternate_safe_hub_reachable",
+    "safe_reserve_margin_ratio",
+    "remaining_payload_units_frac",
+    "fits_heavy_order",
+    "available_fit_orders_frac",
+    "can_load_available_order",
+    "in_warning_nfz",
+    "nearest_warning_nfz_clearance_frac",
+    "heavy_order_capable",
 )
 
 DRONE_FEATURE_NAMES: tuple[str, ...] = (
@@ -169,6 +249,40 @@ DRONE_FEATURE_NAMES: tuple[str, ...] = (
     "docked_hub_outage",
     "docked_hub_warning",
     "docked_hub_waiting_orders_frac",
+) + DRONE_V2_FEATURE_NAMES
+
+CANDIDATE_V2_FEATURE_NAMES: tuple[str, ...] = (
+    "route_storm_exposure_frac",
+    "route_surge_exposure_frac",
+    "route_storm_crossing",
+    "route_surge_crossing",
+    "route_surge_increment_frac",
+    "target_in_storm",
+    "target_in_surge_envelope",
+    "route_storm_clearance_frac",
+    "route_surge_clearance_frac",
+    "route_energy_ratio",
+    "reserve_margin_ratio",
+    "reserve_feasible",
+    "safe_hub_reachable",
+    "alternate_safe_hub_available",
+    "safe_pad_dist_frac",
+    "route_nfz_blocked",
+    "route_active_nfz_blocked",
+    "route_warning_nfz_blocked",
+    "route_nfz_clearance_frac",
+    "crossed_nfz_time_to_activation_frac",
+    "route_progress_frac",
+    "nfz_detour_active",
+    "nfz_tangent_side",
+    "route_forward_progress_frac",
+    "batch_feasible_payload",
+    "batch_remaining_fill_ratio",
+    "batch_is_heavy",
+    "heavy_role_match",
+    "heavy_delegation_needed",
+    "post_scan_pickup_feasible",
+    "post_scan_pickup_fit_frac",
 )
 
 _BASE_CANDIDATE_FEATURE_NAMES: tuple[str, ...] = (
@@ -203,7 +317,7 @@ _BASE_CANDIDATE_FEATURE_NAMES: tuple[str, ...] = (
     "scan_in_sensor_range",
     "cargo_count_frac",
     "heuristic_score_sat",
-)
+) + CANDIDATE_V2_FEATURE_NAMES
 
 _TASK_FEATURE_NAMES: tuple[str, ...] = (
     "task_present",
@@ -275,6 +389,242 @@ def _map_diag(map_size: float) -> float:
 
 def _norm_dist(dist: float, map_size: float) -> float:
     return clamp01(_f(dist) / _map_diag(map_size))
+
+
+def _storm_effective_radius(storm: dict[str, Any]) -> float:
+    radius = max(0.0, _f(storm.get("radius", storm.get("base_radius", 0.0))))
+    target = max(
+        0.0,
+        _f(storm.get("target_radius", storm.get("base_radius", radius))),
+    )
+    return max(radius, target)
+
+
+def _storm_circles(storms: Sequence[dict[str, Any]], *, surge: bool) -> list[dict[str, float]]:
+    circles: list[dict[str, float]] = []
+    for storm in storms:
+        circles.append(
+            {
+                "x": _f(storm.get("x", 0.0)),
+                "y": _f(storm.get("y", 0.0)),
+                "radius": (
+                    _storm_effective_radius(storm)
+                    if surge
+                    else max(0.0, _f(storm.get("radius", storm.get("base_radius", 0.0))))
+                ),
+            }
+        )
+    return circles
+
+
+def _point_segment_distance(
+    px: float, py: float, x1: float, y1: float, x2: float, y2: float
+) -> float:
+    dx = x2 - x1
+    dy = y2 - y1
+    seg_sq = dx * dx + dy * dy
+    if seg_sq <= 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = ((px - x1) * dx + (py - y1) * dy) / seg_sq
+    t = max(0.0, min(1.0, t))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _segment_circle_clearance(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    circles: Sequence[dict[str, float]],
+    map_diag: float,
+) -> float:
+    if not circles:
+        return 1.0
+    clearance = min(
+        max(
+            0.0,
+            _point_segment_distance(
+                _f(c.get("x", 0.0)),
+                _f(c.get("y", 0.0)),
+                x1,
+                y1,
+                x2,
+                y2,
+            )
+            - max(0.0, _f(c.get("radius", 0.0))),
+        )
+        for c in circles
+    )
+    return clamp01(clearance / map_diag)
+
+
+def _segment_intersects_circles(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    circles: Sequence[dict[str, float]],
+) -> bool:
+    return any(
+        segment_intersects_circle(
+            x1,
+            y1,
+            x2,
+            y2,
+            _f(c.get("x", 0.0)),
+            _f(c.get("y", 0.0)),
+            max(0.0, _f(c.get("radius", 0.0))),
+        )
+        for c in circles
+    )
+
+
+def _segment_exposure_fraction(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    circles: Sequence[dict[str, float]],
+    samples: int = 9,
+) -> float:
+    if not circles:
+        return 0.0
+    n = max(2, int(samples))
+    hits = 0
+    for idx in range(n):
+        t = float(idx) / float(n - 1)
+        px = x1 + (x2 - x1) * t
+        py = y1 + (y2 - y1) * t
+        if any(
+            math.hypot(px - _f(c.get("x", 0.0)), py - _f(c.get("y", 0.0)))
+            <= max(0.0, _f(c.get("radius", 0.0)))
+            for c in circles
+        ):
+            hits += 1
+    return clamp01(float(hits) / float(n))
+
+
+def _drone_spec_number(
+    drone: dict[str, Any], key: str, default: float = 0.0
+) -> float:
+    raw = drone.get(key)
+    if raw is not None:
+        return _f(raw, default)
+    drone_class = str(drone.get("drone_class", "")).upper()
+    spec = DRONE_SPECS.get(drone_class, {})
+    return _f(spec.get(key, default), default)
+
+
+def _direct_route_energy(
+    drone: dict[str, Any],
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    payload_weight: float,
+    storms: Sequence[dict[str, Any]],
+    active_nfzs: Sequence[dict[str, Any]],
+    *,
+    steps_hint: float | None = None,
+) -> float:
+    """Conservative direct-route energy estimate using state-only hazards."""
+    dist = distance(x1, y1, x2, y2)
+    if dist <= 1e-6:
+        return 0.0
+    current_storms = _storm_circles(storms, surge=False)
+    storm_hit = _segment_intersects_circles(x1, y1, x2, y2, current_storms)
+    nfz_hit = any(
+        segment_intersects_circle(
+            x1,
+            y1,
+            x2,
+            y2,
+            _f(z.get("x", 0.0)),
+            _f(z.get("y", 0.0)),
+            max(0.0, _f(z.get("radius", 0.0))),
+        )
+        for z in active_nfzs
+        if str(z.get("status", "ACTIVE")).upper() == "ACTIVE"
+    )
+    max_speed = max(1.0, _drone_spec_number(drone, "max_speed", 20.0))
+    start_in_storm = any(
+        math.hypot(x1 - c["x"], y1 - c["y"]) <= c["radius"]
+        for c in current_storms
+    )
+    speed = max_speed * (STORM_SPEED_MULT if start_in_storm else 1.0)
+    steps = (
+        float(steps_hint)
+        if steps_hint is not None and _f(steps_hint) > 0.0
+        else max(1.0, math.ceil(dist / max(1.0, speed)))
+    )
+    base_drain = _drone_spec_number(drone, "base_drain", 1.0)
+    energy = (
+        base_drain * max(1.0, steps)
+        + DIST_DRAIN_COEFF * dist
+        + WEIGHT_DRAIN_COEFF * max(0.0, payload_weight) * max(1.0, steps)
+    ) * (STORM_BATTERY_MULT if storm_hit else 1.0)
+    if nfz_hit:
+        energy += NFZ_EXTRA_DRAIN
+    return float(energy)
+
+
+def _safe_hubs(
+    hubs: Sequence[dict[str, Any]],
+    storms: Sequence[dict[str, Any]],
+    visible_nfzs: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Hubs outside current/target storm envelopes and visible NFZs."""
+    surge_circles = _storm_circles(storms, surge=True)
+    safe: list[dict[str, Any]] = []
+    for hub in hubs:
+        hx = _f(hub.get("x", 0.0))
+        hy = _f(hub.get("y", 0.0))
+        if any(
+            math.hypot(hx - c["x"], hy - c["y"]) <= c["radius"]
+            for c in surge_circles
+        ):
+            continue
+        if any(
+            math.hypot(
+                hx - _f(z.get("x", 0.0)), hy - _f(z.get("y", 0.0))
+            )
+            <= max(0.0, _f(z.get("radius", 0.0)))
+            for z in visible_nfzs
+        ):
+            continue
+        safe.append(hub)
+    return safe
+
+
+def _hub_route_energy(
+    drone: dict[str, Any],
+    from_x: float,
+    from_y: float,
+    payload_weight: float,
+    hubs: Sequence[dict[str, Any]],
+    storms: Sequence[dict[str, Any]],
+    active_nfzs: Sequence[dict[str, Any]],
+) -> list[tuple[float, float, dict[str, Any]]]:
+    options: list[tuple[float, float, dict[str, Any]]] = []
+    for hub in hubs:
+        hx = _f(hub.get("x", 0.0))
+        hy = _f(hub.get("y", 0.0))
+        dist = distance(from_x, from_y, hx, hy)
+        if dist <= HUB_DOCK_RADIUS:
+            cost = 0.0
+        else:
+            cost = _direct_route_energy(
+                drone,
+                from_x,
+                from_y,
+                hx,
+                hy,
+                payload_weight,
+                storms,
+                active_nfzs,
+            )
+        options.append((cost, dist, hub))
+    return options
 
 
 def _battery_ratio(drone: dict[str, Any]) -> float:
@@ -645,6 +995,360 @@ def extract_global_features(state: dict[str, Any]) -> np.ndarray:
         clamp01(min(recon_expiries) / max_ticks) if recon_expiries else 0.0
     )
 
+    # V2 storm/surge exposure, safe pads, NFZ timing, payload/heavy context.
+    storm_surge_circles = _storm_circles(storms, surge=True)
+    storm_growth = max(
+        (
+            max(
+                0.0,
+                _f(
+                    s.get("target_radius", s.get("radius", 0.0)),
+                    _f(s.get("radius", 0.0)),
+                )
+                - _f(s.get("radius", 0.0)),
+            )
+            / map_size
+            for s in storms
+        ),
+        default=0.0,
+    )
+    if hubs:
+        hub_covered = sum(
+            1
+            for h in hubs
+            if any(
+                math.hypot(
+                    _f(h.get("x", 0.0)) - _f(s.get("x", 0.0)),
+                    _f(h.get("y", 0.0)) - _f(s.get("y", 0.0)),
+                )
+                <= max(0.0, _f(s.get("radius", s.get("base_radius", 0.0))))
+                for s in storms
+            )
+        )
+        hub_surge_covered = sum(
+            1
+            for h in hubs
+            if any(
+                math.hypot(
+                    _f(h.get("x", 0.0)) - c["x"],
+                    _f(h.get("y", 0.0)) - c["y"],
+                )
+                <= c["radius"]
+                for c in storm_surge_circles
+            )
+        )
+        storm_hub_clearance = min(
+            (
+                max(
+                    0.0,
+                    math.hypot(
+                        _f(h.get("x", 0.0)) - _f(s.get("x", 0.0)),
+                        _f(h.get("y", 0.0)) - _f(s.get("y", 0.0)),
+                    )
+                    - max(0.0, _f(s.get("radius", s.get("base_radius", 0.0)))),
+                )
+                for h in hubs
+                for s in storms
+            ),
+            default=map_diag,
+        )
+        storm_surge_hub_clearance = min(
+            (
+                max(
+                    0.0,
+                    math.hypot(
+                        _f(h.get("x", 0.0)) - c["x"],
+                        _f(h.get("y", 0.0)) - c["y"],
+                    )
+                    - c["radius"],
+                )
+                for h in hubs
+                for c in storm_surge_circles
+            ),
+            default=map_diag,
+        )
+        storm_covering_hub_frac = hub_covered / len(hubs)
+        storm_surge_covering_hub_frac = hub_surge_covered / len(hubs)
+        storm_min_hub_clearance_frac = clamp01(
+            storm_hub_clearance / map_diag
+        )
+        storm_surge_min_hub_clearance_frac = clamp01(
+            storm_surge_hub_clearance / map_diag
+        )
+    else:
+        storm_covering_hub_frac = 0.0
+        storm_surge_covering_hub_frac = 0.0
+        storm_min_hub_clearance_frac = 1.0
+        storm_surge_min_hub_clearance_frac = 1.0
+
+    storm_max_speed = 0.0
+    for s in storms:
+        svx = _f(s.get("vx", 0.0)) + STORM_WIND_COUPLING * wind_vx
+        svy = _f(s.get("vy", 0.0)) + STORM_WIND_COUPLING * wind_vy
+        storm_max_speed = max(storm_max_speed, math.hypot(svx, svy))
+
+    if active_drones:
+        storm_surge_in_count = sum(
+            1
+            for d in active_drones
+            if any(
+                math.hypot(
+                    _f(d.get("x", 0.0)) - c["x"],
+                    _f(d.get("y", 0.0)) - c["y"],
+                )
+                <= c["radius"]
+                for c in storm_surge_circles
+            )
+        )
+        storm_in_surge_envelope_frac = (
+            storm_surge_in_count / len(active_drones)
+        )
+    else:
+        storm_in_surge_envelope_frac = 0.0
+
+    safe_hub_list = _safe_hubs(hubs, storms, nfzs)
+    safe_hub_count = len(safe_hub_list)
+    safe_hub_count_frac = safe_hub_count / hub_count if hub_count else 0.0
+    powered_safe_count = sum(
+        1
+        for h in safe_hub_list
+        if str(h.get("power_status", "ONLINE")).upper() != "OUTAGE"
+    )
+    powered_safe_hub_frac = (
+        powered_safe_count / hub_count if hub_count else 0.0
+    )
+    active_nfzs = nfz_active
+    reserve_target_hubs = safe_hub_list if safe_hub_list else hubs
+    safe_reachable_count = 0
+    alternate_safe_reachable_count = 0
+    reserve_margins: list[float] = []
+    for d in active_drones:
+        dx = _f(d.get("x", 0.0))
+        dy = _f(d.get("y", 0.0))
+        battery = _f(d.get("battery", 0.0))
+        max_batt = max(1e-9, _drone_spec_number(d, "max_battery", 1.0))
+        payload = _f(d.get("payload_weight", 0.0))
+        safe_options = _hub_route_energy(
+            d, dx, dy, payload, safe_hub_list, storms, active_nfzs
+        )
+        reachable_safe = [
+            cost for cost, _dist, _hub in safe_options if cost <= battery + 1e-9
+        ]
+        if reachable_safe:
+            safe_reachable_count += 1
+        if len(reachable_safe) >= 2:
+            alternate_safe_reachable_count += 1
+        fallback_options = (
+            safe_options
+            if safe_options
+            else _hub_route_energy(
+                d,
+                dx,
+                dy,
+                payload,
+                reserve_target_hubs,
+                storms,
+                active_nfzs,
+            )
+        )
+        if fallback_options:
+            min_cost = min(cost for cost, _dist, _hub in fallback_options)
+            reserve_margins.append(
+                max(-1.0, min(1.0, (battery - min_cost) / max_batt))
+            )
+    fleet_safe_hub_reachable_frac = (
+        safe_reachable_count / len(active_drones) if active_drones else 0.0
+    )
+    fleet_alternate_safe_hub_reachable_frac = (
+        alternate_safe_reachable_count / len(active_drones)
+        if active_drones
+        else 0.0
+    )
+    fleet_mean_safe_reserve_ratio = (
+        sum(reserve_margins) / len(reserve_margins)
+        if reserve_margins
+        else 0.0
+    )
+    fleet_min_safe_reserve_ratio = (
+        min(reserve_margins) if reserve_margins else 0.0
+    )
+
+    if nfz_warning:
+        warning_times = [
+            max(0.0, _f(z.get("start_tick", tick), tick) - tick)
+            for z in nfz_warning
+        ]
+        nfz_min_warning_time_frac = clamp01(
+            min(warning_times) / NFZ_WARNING_TICKS_NORM
+        )
+    else:
+        nfz_min_warning_time_frac = 0.0
+    if nfz_active:
+        active_ends = [
+            max(0.0, _f(z.get("end_tick", tick), tick) - tick)
+            for z in nfz_active
+        ]
+        nfz_min_active_end_frac = clamp01(
+            min(active_ends) / max(1.0, float(max_ticks))
+        )
+    else:
+        nfz_min_active_end_frac = 0.0
+    if active_drones and nfz_warning:
+        warning_clearance = min(
+            max(
+                0.0,
+                distance(
+                    _f(d.get("x", 0.0)),
+                    _f(d.get("y", 0.0)),
+                    _f(z.get("x", 0.0)),
+                    _f(z.get("y", 0.0)),
+                )
+                - max(0.0, _f(z.get("radius", 0.0))),
+            )
+            for d in active_drones
+            for z in nfz_warning
+        )
+        nfz_min_warning_clearance_frac = clamp01(
+            warning_clearance / map_diag
+        )
+    else:
+        nfz_min_warning_clearance_frac = 1.0
+    if active_drones:
+        visible_nfz_in_count = sum(
+            1
+            for d in active_drones
+            if any(
+                distance(
+                    _f(d.get("x", 0.0)),
+                    _f(d.get("y", 0.0)),
+                    _f(z.get("x", 0.0)),
+                    _f(z.get("y", 0.0)),
+                )
+                <= max(0.0, _f(z.get("radius", 0.0)))
+                for z in nfzs
+            )
+        )
+        nfz_visible_in_frac = visible_nfz_in_count / len(active_drones)
+    else:
+        nfz_visible_in_frac = 0.0
+
+    if available_count:
+        light_avail = sum(
+            1
+            for o in available_orders
+            if _f(o.get("weight", 0.0)) <= SCOUT_ORDER_WEIGHT_THRESHOLD
+        )
+        heavy_avail = sum(
+            1
+            for o in available_orders
+            if _f(o.get("weight", 0.0)) > HEAVY_ORDER_WEIGHT_THRESHOLD
+        )
+        medium_avail = available_count - light_avail - heavy_avail
+        heavy_available_weight = sum(
+            _f(o.get("weight", 0.0))
+            for o in available_orders
+            if _f(o.get("weight", 0.0)) > HEAVY_ORDER_WEIGHT_THRESHOLD
+        )
+        available_light_order_frac = light_avail / available_count
+        available_medium_order_frac = medium_avail / available_count
+        available_heavy_order_frac = heavy_avail / available_count
+        available_mean_weight_frac = (
+            sum(_f(o.get("weight", 0.0)) for o in available_orders)
+            / available_count
+            / MAX_PAYLOAD_NORM
+        )
+    else:
+        heavy_available_weight = 0.0
+        available_light_order_frac = 0.0
+        available_medium_order_frac = 0.0
+        available_heavy_order_frac = 0.0
+        available_mean_weight_frac = 0.0
+    remaining_capacities = [
+        max(
+            0.0,
+            _drone_spec_number(d, "max_payload", 0.0)
+            - _f(d.get("payload_weight", 0.0)),
+        )
+        for d in active_drones
+    ]
+    if available_count and remaining_capacities:
+        fit_count = sum(
+            1
+            for o in available_orders
+            if any(
+                cap + 1e-6 >= _f(o.get("weight", 0.0))
+                for cap in remaining_capacities
+            )
+        )
+        available_fit_any_drone_frac = fit_count / available_count
+    else:
+        available_fit_any_drone_frac = 0.0
+    if recon and hubs:
+        recon_zone_min_hub_dist_frac = min(
+            _norm_dist(
+                min(
+                    distance(
+                        _f(z.get("x", 0.0)),
+                        _f(z.get("y", 0.0)),
+                        _f(h.get("x", 0.0)),
+                        _f(h.get("y", 0.0)),
+                    )
+                    for h in hubs
+                ),
+                map_size,
+            )
+            for z in recon
+        )
+    else:
+        recon_zone_min_hub_dist_frac = 1.0
+
+    total_payload_capacity = sum(
+        max(0.0, _drone_spec_number(d, "max_payload", 0.0))
+        for d in active_drones
+    )
+    heavy_payload_capacity = sum(
+        max(0.0, _drone_spec_number(d, "max_payload", 0.0))
+        for d in active_drones
+        if str(d.get("drone_class", "")).upper() == "HEAVY"
+    )
+    heavy_fleet_payload_share = (
+        heavy_payload_capacity / total_payload_capacity
+        if total_payload_capacity > 0.0
+        else 0.0
+    )
+    orders_by_id = {str(o.get("id", "")): o for o in orders}
+    total_cargo_weight = 0.0
+    heavy_cargo_weight = 0.0
+    for d in active_drones:
+        is_heavy = str(d.get("drone_class", "")).upper() == "HEAVY"
+        for oid in d.get("cargo") or []:
+            order = orders_by_id.get(str(oid))
+            weight = _f(order.get("weight", 0.0)) if order else 0.0
+            total_cargo_weight += weight
+            if is_heavy:
+                heavy_cargo_weight += weight
+    heavy_cargo_weight_share = (
+        heavy_cargo_weight / total_cargo_weight
+        if total_cargo_weight > 0.0
+        else 0.0
+    )
+    heavy_remaining_capacity = sum(
+        max(
+            0.0,
+            _drone_spec_number(d, "max_payload", 0.0)
+            - _f(d.get("payload_weight", 0.0)),
+        )
+        for d in active_drones
+        if str(d.get("drone_class", "")).upper() == "HEAVY"
+    )
+    if heavy_available_weight > 0.0 or heavy_remaining_capacity > 0.0:
+        heavy_available_weight_to_capacity_sat = clamp01(
+            heavy_available_weight
+            / (heavy_available_weight + heavy_remaining_capacity)
+        )
+    else:
+        heavy_available_weight_to_capacity_sat = 0.0
+
     values: dict[str, float] = {
         "progress_frac": progress,
         "remaining_frac": remaining,
@@ -743,6 +1447,61 @@ def extract_global_features(state: dict[str, Any]) -> np.ndarray:
             recon_hidden, RECON_HIDDEN_NORM
         ),
         "recon_min_expiry_frac": recon_min_expiry,
+        "storm_surge_growth_frac": clamp01(storm_growth),
+        "storm_covering_hub_frac": clamp01(storm_covering_hub_frac),
+        "storm_surge_covering_hub_frac": clamp01(
+            storm_surge_covering_hub_frac
+        ),
+        "storm_min_hub_clearance_frac": clamp01(
+            storm_min_hub_clearance_frac
+        ),
+        "storm_surge_min_hub_clearance_frac": clamp01(
+            storm_surge_min_hub_clearance_frac
+        ),
+        "storm_max_speed_norm": clamp(
+            storm_max_speed / WIND_SPEED_NORM, 0.0, 1.5
+        ),
+        "storm_in_surge_envelope_frac": clamp01(
+            storm_in_surge_envelope_frac
+        ),
+        "safe_hub_count_frac": clamp01(safe_hub_count_frac),
+        "powered_safe_hub_frac": clamp01(powered_safe_hub_frac),
+        "fleet_safe_hub_reachable_frac": clamp01(
+            fleet_safe_hub_reachable_frac
+        ),
+        "fleet_alternate_safe_hub_reachable_frac": clamp01(
+            fleet_alternate_safe_hub_reachable_frac
+        ),
+        "fleet_mean_safe_reserve_ratio": clamp(
+            fleet_mean_safe_reserve_ratio, -1.0, 1.0
+        ),
+        "fleet_min_safe_reserve_ratio": clamp(
+            fleet_min_safe_reserve_ratio, -1.0, 1.0
+        ),
+        "nfz_min_warning_time_frac": clamp01(nfz_min_warning_time_frac),
+        "nfz_min_active_end_frac": clamp01(nfz_min_active_end_frac),
+        "nfz_min_warning_clearance_frac": clamp01(
+            nfz_min_warning_clearance_frac
+        ),
+        "nfz_visible_in_frac": clamp01(nfz_visible_in_frac),
+        "available_light_order_frac": clamp01(available_light_order_frac),
+        "available_medium_order_frac": clamp01(available_medium_order_frac),
+        "available_heavy_order_frac": clamp01(available_heavy_order_frac),
+        "available_heavy_weight_frac": clamp01(
+            heavy_available_weight / AVAILABLE_HEAVY_WEIGHT_NORM
+        ),
+        "available_mean_weight_frac": clamp01(available_mean_weight_frac),
+        "available_fit_any_drone_frac": clamp01(
+            available_fit_any_drone_frac
+        ),
+        "recon_zone_min_hub_dist_frac": clamp01(
+            recon_zone_min_hub_dist_frac
+        ),
+        "heavy_fleet_payload_share": clamp01(heavy_fleet_payload_share),
+        "heavy_cargo_weight_share": clamp01(heavy_cargo_weight_share),
+        "heavy_available_weight_to_capacity_sat": clamp01(
+            heavy_available_weight_to_capacity_sat
+        ),
     }
     return np.asarray(
         [values[name] for name in GLOBAL_FEATURE_NAMES], dtype=np.float32
@@ -921,6 +1680,182 @@ def extract_drone_features(
             at_hub.get("waiting_orders", 0), HUB_MAX_WAITING_NORM
         )
 
+    # V2: surge envelope, safe/alternate pads, reserve, payload fit, NFZ.
+    surge_circles = _storm_circles(storms, surge=True)
+    active_nfz_list = [
+        z
+        for z in nfzs
+        if str(z.get("status", "ACTIVE")).upper() == "ACTIVE"
+    ]
+    warning_nfz_list = [
+        z
+        for z in nfzs
+        if str(z.get("status", "ACTIVE")).upper() == "WARNING"
+    ]
+    in_surge_envelope = any(
+        distance(dx, dy, c["x"], c["y"]) <= c["radius"]
+        for c in surge_circles
+    )
+    nearest_surge_clearance = clamp01(
+        min(
+            (
+                max(
+                    0.0,
+                    distance(dx, dy, c["x"], c["y"]) - c["radius"],
+                )
+                for c in surge_circles
+            ),
+            default=map_diag,
+        )
+        / map_diag
+    )
+    safe_hub_list = _safe_hubs(hubs, storms, nfzs)
+    safe_hub_ids = {str(h.get("id", "")) for h in safe_hub_list}
+    if safe_hub_list:
+        nearest_safe_hub = min(
+            safe_hub_list,
+            key=lambda h: (
+                distance(dx, dy, _f(h.get("x", 0.0)), _f(h.get("y", 0.0))),
+                str(h.get("id", "")),
+            ),
+        )
+        safe_hub_dx = clamp(
+            (_f(nearest_safe_hub.get("x", 0.0)) - dx) / map_size,
+            -1.0,
+            1.0,
+        )
+        safe_hub_dy = clamp(
+            (_f(nearest_safe_hub.get("y", 0.0)) - dy) / map_size,
+            -1.0,
+            1.0,
+        )
+        nearest_safe_hub_dist = _norm_dist(
+            distance(
+                dx,
+                dy,
+                _f(nearest_safe_hub.get("x", 0.0)),
+                _f(nearest_safe_hub.get("y", 0.0)),
+            ),
+            map_size,
+        )
+    else:
+        safe_hub_dx = 0.0
+        safe_hub_dy = 0.0
+        nearest_safe_hub_dist = 1.0
+    powered_safe = [
+        h
+        for h in safe_hub_list
+        if str(h.get("power_status", "ONLINE")).upper() != "OUTAGE"
+    ]
+    if powered_safe:
+        nearest_powered_safe_dist = min(
+            _norm_dist(
+                distance(
+                    dx,
+                    dy,
+                    _f(h.get("x", 0.0)),
+                    _f(h.get("y", 0.0)),
+                ),
+                map_size,
+            )
+            for h in powered_safe
+        )
+    else:
+        nearest_powered_safe_dist = 1.0
+    safe_hub_count_frac = len(safe_hub_list) / len(hubs) if hubs else 0.0
+    in_safe_hub = bool(
+        at_hub is not None and str(at_hub.get("id", "")) in safe_hub_ids
+    )
+    battery = _f(drone.get("battery", 0.0))
+    max_battery_value = max(
+        1e-9, _drone_spec_number(drone, "max_battery", 1.0)
+    )
+    payload_weight = _f(drone.get("payload_weight", 0.0))
+    payload_capacity = max(0.0, max_payload)
+    remaining_capacity = max(0.0, payload_capacity - payload_weight)
+    safe_energy_options = _hub_route_energy(
+        drone,
+        dx,
+        dy,
+        payload_weight,
+        safe_hub_list,
+        storms,
+        active_nfz_list,
+    )
+    reachable_safe_costs = [
+        cost
+        for cost, _dist, _hub in safe_energy_options
+        if cost <= battery + 1e-9
+    ]
+    safe_hub_reachable = bool(reachable_safe_costs)
+    alternate_safe_hub_reachable = len(reachable_safe_costs) >= 2
+    if safe_energy_options:
+        nearest_safe_cost = min(
+            cost for cost, _dist, _hub in safe_energy_options
+        )
+    else:
+        fallback_energy_options = _hub_route_energy(
+            drone,
+            dx,
+            dy,
+            payload_weight,
+            hubs,
+            storms,
+            active_nfz_list,
+        )
+        nearest_safe_cost = (
+            min(cost for cost, _dist, _hub in fallback_energy_options)
+            if fallback_energy_options
+            else 0.0
+        )
+    safe_reserve_margin_ratio = clamp(
+        (battery - nearest_safe_cost) / max_battery_value, -1.0, 1.0
+    )
+    available_orders = [
+        o
+        for o in list(state.get("orders") or [])
+        if str(o.get("status", "AVAILABLE")).upper() == "AVAILABLE"
+    ]
+    fitting_orders = [
+        o
+        for o in available_orders
+        if _f(o.get("weight", 0.0)) <= remaining_capacity + 1e-6
+    ]
+    available_fit_orders_frac = (
+        len(fitting_orders) / len(available_orders)
+        if available_orders
+        else 0.0
+    )
+    in_warning_nfz = any(
+        distance(
+            dx,
+            dy,
+            _f(z.get("x", 0.0)),
+            _f(z.get("y", 0.0)),
+        )
+        <= max(0.0, _f(z.get("radius", 0.0)))
+        for z in warning_nfz_list
+    )
+    if warning_nfz_list:
+        nearest_warning_nfz_clearance = clamp01(
+            min(
+                max(
+                    0.0,
+                    distance(
+                        dx,
+                        dy,
+                        _f(z.get("x", 0.0)),
+                        _f(z.get("y", 0.0)),
+                    )
+                    - max(0.0, _f(z.get("radius", 0.0))),
+                )
+                for z in warning_nfz_list
+            )
+            / map_diag
+        )
+    else:
+        nearest_warning_nfz_clearance = 1.0
+
     values: dict[str, float] = {
         "x_frac": clamp01(dx / map_size),
         "y_frac": clamp01(dy / map_size),
@@ -967,6 +1902,34 @@ def extract_drone_features(
         "docked_hub_outage": docked_outage,
         "docked_hub_warning": docked_warning,
         "docked_hub_waiting_orders_frac": docked_waiting_frac,
+        "in_surge_envelope": _flag(in_surge_envelope),
+        "nearest_surge_clearance_frac": nearest_surge_clearance,
+        "nearest_safe_hub_dx_frac": safe_hub_dx,
+        "nearest_safe_hub_dy_frac": safe_hub_dy,
+        "nearest_safe_hub_dist_frac": nearest_safe_hub_dist,
+        "nearest_powered_safe_hub_dist_frac": nearest_powered_safe_dist,
+        "safe_hub_count_frac": clamp01(safe_hub_count_frac),
+        "in_safe_hub": _flag(in_safe_hub),
+        "safe_hub_reachable": _flag(safe_hub_reachable),
+        "alternate_safe_hub_reachable": _flag(
+            alternate_safe_hub_reachable
+        ),
+        "safe_reserve_margin_ratio": safe_reserve_margin_ratio,
+        "remaining_payload_units_frac": clamp01(
+            remaining_capacity / MAX_PAYLOAD_NORM
+        ),
+        "fits_heavy_order": _flag(
+            remaining_capacity + 1e-6 >= HEAVY_ORDER_WEIGHT_THRESHOLD
+        ),
+        "available_fit_orders_frac": clamp01(available_fit_orders_frac),
+        "can_load_available_order": _flag(bool(fitting_orders)),
+        "in_warning_nfz": _flag(in_warning_nfz),
+        "nearest_warning_nfz_clearance_frac": clamp01(
+            nearest_warning_nfz_clearance
+        ),
+        "heavy_order_capable": _flag(
+            payload_capacity + 1e-6 >= HEAVY_ORDER_WEIGHT_THRESHOLD
+        ),
     }
     return np.asarray(
         [values[name] for name in DRONE_FEATURE_NAMES], dtype=np.float32
@@ -1004,6 +1967,7 @@ def extract_candidate_features(
     state = state or {}
     drone = drone or {}
     map_size = _map_size(state)
+    map_diag = _map_diag(map_size)
     max_ticks = _max_ticks(state)
     tick = int(_f(state.get("tick", 0)))
 
@@ -1098,6 +2062,308 @@ def extract_candidate_features(
     cargo_count_frac = _clip_pos_norm(cargo_count, CARGO_COUNT_NORM)
     heuristic_score_sat = math.tanh(_f(candidate.score))
 
+    # V2: storm/surge route exposure, reserve/alternate pads, NFZ route
+    # signals, post-recon payload fit, and heavy-role context.
+    storms = list(state.get("storms") or [])
+    visible_nfzs = list(state.get("no_fly_zones") or [])
+    active_nfz_list = [
+        z
+        for z in visible_nfzs
+        if str(z.get("status", "ACTIVE")).upper() == "ACTIVE"
+    ]
+    warning_nfz_list = [
+        z
+        for z in visible_nfzs
+        if str(z.get("status", "ACTIVE")).upper() == "WARNING"
+    ]
+    hubs = list(state.get("hubs") or [])
+    orders_by_id = {
+        str(o.get("id", "")): o for o in list(state.get("orders") or [])
+    }
+    if point is not None:
+        tx, ty = point
+    else:
+        tx, ty = dx, dy
+    current_storm_circles = _storm_circles(storms, surge=False)
+    surge_circles = _storm_circles(storms, surge=True)
+    visible_nfz_circles = [
+        {
+            "x": _f(z.get("x", 0.0)),
+            "y": _f(z.get("y", 0.0)),
+            "radius": max(0.0, _f(z.get("radius", 0.0))),
+        }
+        for z in visible_nfzs
+    ]
+    active_nfz_circles = [
+        {
+            "x": _f(z.get("x", 0.0)),
+            "y": _f(z.get("y", 0.0)),
+            "radius": max(0.0, _f(z.get("radius", 0.0))),
+        }
+        for z in active_nfz_list
+    ]
+    warning_nfz_circles = [
+        {
+            "x": _f(z.get("x", 0.0)),
+            "y": _f(z.get("y", 0.0)),
+            "radius": max(0.0, _f(z.get("radius", 0.0))),
+        }
+        for z in warning_nfz_list
+    ]
+    route_storm_exposure = _segment_exposure_fraction(
+        dx, dy, tx, ty, current_storm_circles
+    )
+    route_surge_exposure = _segment_exposure_fraction(
+        dx, dy, tx, ty, surge_circles
+    )
+    route_storm_crossing = _segment_intersects_circles(
+        dx, dy, tx, ty, current_storm_circles
+    )
+    route_surge_crossing = _segment_intersects_circles(
+        dx, dy, tx, ty, surge_circles
+    )
+    route_surge_increment = max(
+        0.0, route_surge_exposure - route_storm_exposure
+    )
+    target_in_storm = any(
+        math.hypot(tx - c["x"], ty - c["y"]) <= c["radius"]
+        for c in current_storm_circles
+    )
+    target_in_surge_envelope = any(
+        math.hypot(tx - c["x"], ty - c["y"]) <= c["radius"]
+        for c in surge_circles
+    )
+    route_storm_clearance = _segment_circle_clearance(
+        dx, dy, tx, ty, current_storm_circles, map_diag
+    )
+    route_surge_clearance = _segment_circle_clearance(
+        dx, dy, tx, ty, surge_circles, map_diag
+    )
+
+    drone_class = str(drone.get("drone_class", "")).upper()
+    battery = _f(drone.get("battery", 0.0))
+    payload_before = _f(drone.get("payload_weight", 0.0))
+    remaining_capacity = max(0.0, max_payload - payload_before)
+    target_order_weights = [
+        _f(orders_by_id[str(oid)].get("weight", 0.0))
+        for oid in candidate.target_order_ids
+        if str(oid) in orders_by_id
+    ]
+    if kind in ("load", "pickup"):
+        payload_after = min(
+            max_payload, payload_before + max(0.0, batch_weight)
+        )
+    elif kind == "deliver":
+        delivered_weight = sum(target_order_weights)
+        payload_after = max(0.0, payload_before - delivered_weight)
+    elif kind == "unload":
+        unloaded_weight = sum(target_order_weights)
+        payload_after = max(0.0, payload_before - unloaded_weight)
+    else:
+        payload_after = payload_before
+
+    meta_drain = max(0.0, _metadata_number(meta, "predicted_drain"))
+    if action_type == "MOVE" and point is not None:
+        out_energy = _direct_route_energy(
+            drone,
+            dx,
+            dy,
+            tx,
+            ty,
+            payload_before,
+            storms,
+            active_nfz_list,
+            steps_hint=candidate.eta_ticks,
+        )
+    else:
+        out_energy = max(0.0, meta_drain)
+    battery_after_out = battery - out_energy
+    safe_hub_list = _safe_hubs(hubs, storms, visible_nfzs)
+    target_safe_hubs = safe_hub_list if safe_hub_list else hubs
+    return_options = _hub_route_energy(
+        drone,
+        tx,
+        ty,
+        payload_after,
+        target_safe_hubs,
+        storms,
+        active_nfz_list,
+    )
+    return_energy = (
+        min(cost for cost, _dist, _hub in return_options)
+        if return_options
+        else 0.0
+    )
+    safe_pad_distance = (
+        min(
+            _norm_dist(dist, map_size)
+            for _cost, dist, _hub in return_options
+        )
+        if return_options
+        else 1.0
+    )
+    total_route_energy = max(0.0, out_energy) + max(0.0, return_energy)
+    route_energy_ratio = clamp01(total_route_energy / max_battery)
+    reserve_margin = clamp(
+        (battery - total_route_energy) / max_battery, -1.0, 1.0
+    )
+    reserve_feasible = (
+        battery - total_route_energy
+        >= RESERVE_MARGIN_FRACTION * max_battery
+    )
+    safe_hub_reachable = bool(battery_after_out + 1e-9 >= return_energy)
+    reachable_safe_count = sum(
+        1
+        for cost, _dist, _hub in return_options
+        if cost <= battery_after_out + 1e-9
+    )
+    alternate_safe_hub_available = reachable_safe_count >= 2
+
+    route_nfz_blocked = _segment_intersects_circles(
+        dx, dy, tx, ty, visible_nfz_circles
+    )
+    route_active_nfz_blocked = _segment_intersects_circles(
+        dx, dy, tx, ty, active_nfz_circles
+    )
+    route_warning_nfz_blocked = _segment_intersects_circles(
+        dx, dy, tx, ty, warning_nfz_circles
+    )
+    route_nfz_clearance = _segment_circle_clearance(
+        dx, dy, tx, ty, visible_nfz_circles, map_diag
+    )
+    crossed_warning_times: list[float] = []
+    for zone in warning_nfz_list:
+        if segment_intersects_circle(
+            dx,
+            dy,
+            tx,
+            ty,
+            _f(zone.get("x", 0.0)),
+            _f(zone.get("y", 0.0)),
+            max(0.0, _f(zone.get("radius", 0.0))),
+        ):
+            start_tick = _f(zone.get("start_tick", tick), float(tick))
+            crossed_warning_times.append(
+                clamp01(
+                    max(0.0, start_tick - float(tick))
+                    / NFZ_WARNING_TICKS_NORM
+                )
+            )
+    crossed_nfz_time_to_activation = (
+        min(crossed_warning_times) if crossed_warning_times else 0.0
+    )
+    route_progress_frac = clamp01(
+        _metadata_number(meta, "route_progress_frac", 0.0)
+    )
+    nfz_detour_active = _flag(
+        meta.get("nfz_detour_active", meta.get("detour_active", False))
+    )
+    nfz_tangent_side = clamp(
+        _metadata_number(meta, "nfz_tangent_side", 0.0), -1.0, 1.0
+    )
+    route_forward_progress = clamp(
+        _metadata_number(
+            meta,
+            "route_forward_progress_frac",
+            _metadata_number(meta, "forward_progress_frac", 0.0),
+        ),
+        -1.0,
+        1.0,
+    )
+
+    target_weight = max(
+        batch_weight,
+        max(target_order_weights, default=0.0),
+    )
+    batch_feasible_payload = (
+        kind in ("load", "pickup")
+        and batch_weight > 0.0
+        and batch_weight <= remaining_capacity + 1e-6
+    )
+    batch_remaining_fill = (
+        clamp01(batch_weight / remaining_capacity)
+        if kind in ("load", "pickup") and remaining_capacity > 1e-9
+        else 0.0
+    )
+    batch_is_heavy = target_weight > HEAVY_ORDER_WEIGHT_THRESHOLD
+    heavy_role_match = drone_class == "HEAVY" and batch_is_heavy
+    heavy_delegation_needed = drone_class != "HEAVY" and batch_is_heavy
+
+    meta_post_scan_feasible = meta.get("post_scan_pickup_feasible")
+    meta_post_scan_fit = meta.get("post_scan_pickup_fit_frac")
+    if meta_post_scan_feasible is not None:
+        post_scan_pickup_feasible = _flag(meta_post_scan_feasible)
+    elif kind == "scan" and remaining_capacity > 1e-6:
+        if hubs:
+            nearest_scan_hub = min(
+                hubs,
+                key=lambda h: (
+                    distance(
+                        tx,
+                        ty,
+                        _f(h.get("x", 0.0)),
+                        _f(h.get("y", 0.0)),
+                    ),
+                    str(h.get("id", "")),
+                ),
+            )
+            pickup_options = _hub_route_energy(
+                drone,
+                tx,
+                ty,
+                payload_before,
+                [nearest_scan_hub],
+                storms,
+                active_nfz_list,
+            )
+            pickup_cost = (
+                pickup_options[0][0] if pickup_options else 0.0
+            )
+            hx = _f(nearest_scan_hub.get("x", 0.0))
+            hy = _f(nearest_scan_hub.get("y", 0.0))
+            post_pickup_safe_hubs = safe_hub_list or [nearest_scan_hub]
+            post_pickup_options = _hub_route_energy(
+                drone,
+                hx,
+                hy,
+                payload_before + max(0.0, remaining_capacity),
+                post_pickup_safe_hubs,
+                storms,
+                active_nfz_list,
+            )
+            post_pickup_cost = (
+                min(cost for cost, _dist, _hub in post_pickup_options)
+                if post_pickup_options
+                else 0.0
+            )
+            post_scan_pickup_feasible = (
+                battery_after_out - pickup_cost - post_pickup_cost
+                >= RESERVE_MARGIN_FRACTION * max_battery
+            )
+        else:
+            post_scan_pickup_feasible = False
+    else:
+        post_scan_pickup_feasible = False
+    if meta_post_scan_fit is not None:
+        post_scan_pickup_fit = clamp01(_f(meta_post_scan_fit))
+    elif kind == "scan":
+        available_state_orders = [
+            o
+            for o in orders_by_id.values()
+            if str(o.get("status", "AVAILABLE")).upper() == "AVAILABLE"
+        ]
+        if available_state_orders:
+            avg_weight = sum(
+                _f(o.get("weight", 0.0)) for o in available_state_orders
+            ) / len(available_state_orders)
+        else:
+            avg_weight = HEAVY_ORDER_WEIGHT_THRESHOLD
+        post_scan_pickup_fit = clamp01(
+            remaining_capacity / max(1.0, avg_weight)
+        )
+    else:
+        post_scan_pickup_fit = 0.0
+
     values: dict[str, float] = {
         **{
             f"kind_{k}": _flag(kind == k) for k in CANDIDATE_KINDS
@@ -1135,6 +2401,41 @@ def extract_candidate_features(
         "scan_in_sensor_range": scan_in_range,
         "cargo_count_frac": cargo_count_frac,
         "heuristic_score_sat": clamp(heuristic_score_sat, -1.0, 1.0),
+        "route_storm_exposure_frac": clamp01(route_storm_exposure),
+        "route_surge_exposure_frac": clamp01(route_surge_exposure),
+        "route_storm_crossing": _flag(route_storm_crossing),
+        "route_surge_crossing": _flag(route_surge_crossing),
+        "route_surge_increment_frac": clamp01(route_surge_increment),
+        "target_in_storm": _flag(target_in_storm),
+        "target_in_surge_envelope": _flag(target_in_surge_envelope),
+        "route_storm_clearance_frac": clamp01(route_storm_clearance),
+        "route_surge_clearance_frac": clamp01(route_surge_clearance),
+        "route_energy_ratio": clamp01(route_energy_ratio),
+        "reserve_margin_ratio": clamp(reserve_margin, -1.0, 1.0),
+        "reserve_feasible": _flag(reserve_feasible),
+        "safe_hub_reachable": _flag(safe_hub_reachable),
+        "alternate_safe_hub_available": _flag(
+            alternate_safe_hub_available
+        ),
+        "safe_pad_dist_frac": clamp01(safe_pad_distance),
+        "route_nfz_blocked": _flag(route_nfz_blocked),
+        "route_active_nfz_blocked": _flag(route_active_nfz_blocked),
+        "route_warning_nfz_blocked": _flag(route_warning_nfz_blocked),
+        "route_nfz_clearance_frac": clamp01(route_nfz_clearance),
+        "crossed_nfz_time_to_activation_frac": clamp01(
+            crossed_nfz_time_to_activation
+        ),
+        "route_progress_frac": route_progress_frac,
+        "nfz_detour_active": nfz_detour_active,
+        "nfz_tangent_side": nfz_tangent_side,
+        "route_forward_progress_frac": route_forward_progress,
+        "batch_feasible_payload": _flag(batch_feasible_payload),
+        "batch_remaining_fill_ratio": clamp01(batch_remaining_fill),
+        "batch_is_heavy": _flag(batch_is_heavy),
+        "heavy_role_match": _flag(heavy_role_match),
+        "heavy_delegation_needed": _flag(heavy_delegation_needed),
+        "post_scan_pickup_feasible": _flag(post_scan_pickup_feasible),
+        "post_scan_pickup_fit_frac": clamp01(post_scan_pickup_fit),
     }
 
     if task is None:
@@ -1209,6 +2510,7 @@ def extract_decision_features(
 
 __all__ = [
     "FEATURE_VERSION",
+    "FEATURE_SCHEMA",
     "DRONE_CLASSES",
     "PRIORITY_WEIGHTS",
     "CANDIDATE_KINDS",
@@ -1216,9 +2518,13 @@ __all__ = [
     "GLOBAL_FEATURE_NAMES",
     "DRONE_FEATURE_NAMES",
     "CANDIDATE_FEATURE_NAMES",
+    "GLOBAL_V2_FEATURE_NAMES",
+    "DRONE_V2_FEATURE_NAMES",
+    "CANDIDATE_V2_FEATURE_NAMES",
     "GLOBAL_DIM",
     "DRONE_DIM",
     "CANDIDATE_DIM",
+    "HEAVY_ORDER_WEIGHT_THRESHOLD",
     "DecisionFeatures",
     "coerce_mask",
     "candidate_matches_task",

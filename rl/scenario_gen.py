@@ -4,16 +4,28 @@ Generates JSON-compatible scenario dictionaries matching the public scenario
 schema and the hidden-map notes (tighter budgets, pad shortages, heavier cargo,
 rotating blackouts, relays, larger recon zones, 145–205 orders).
 
+V2 additions (preserve existing `generate_scenario` outputs for existing seeds):
+- `generate_v2_scenario` / `generate_v2_curriculum_scenario`: targeted domain
+  randomization with storm-over-hub/pad + early surge, mid-route NFZ warning,
+  recon zone/hidden orders, and guaranteed heavy orders.
+- `generate_v2_stress_scenarios`: fixed 8-scenario v2 stress evaluation suite.
+- `sample_training_draft`: training-only deterministic 50/25/25 no-heavy /
+  mixed-heavy / heavy-heavy fleet draft sampler within budget/max size.
+
 Deterministic: the same seed always produces the exact same scenario.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 import random
 from typing import Any, Sequence
 
 from skyfleet.helpers import DRONE_SPECS
+from skyfleet.validator import validate_fleet_draft
+
+from .recruiter import FleetRecruiter, recruit_fleet
 
 BIOMES = (
     "valley",
@@ -29,6 +41,12 @@ VALIDATION_SEED_COUNT = 16
 VALIDATION_SEEDS: tuple[int, ...] = tuple(
     VALIDATION_SEED_BASE + i for i in range(VALIDATION_SEED_COUNT)
 )
+V2_STRESS_SEED_BASE = 950_000
+V2_STRESS_SEED_COUNT = 8
+V2_STRESS_SEEDS: tuple[int, ...] = tuple(
+    V2_STRESS_SEED_BASE + i for i in range(V2_STRESS_SEED_COUNT)
+)
+TRAINING_DRAFT_MODES = ("v1_no_heavy", "mixed_heavy", "heavy_heavy")
 
 MAX_MAP_SIZE = 1000.0
 
@@ -537,6 +555,575 @@ def generate_curriculum_scenario(seed: int, level: int) -> dict[str, Any]:
     if lvl == 1:
         return _generate_medium_curriculum_scenario(seed)
     return generate_scenario(seed)
+
+
+def _clamp_coord(value: float) -> float:
+    return round(max(15.0, min(MAX_MAP_SIZE - 15.0, float(value))), 1)
+
+
+def _v2_order_weight(rng: random.Random, heavy_prob: float = 0.30) -> float:
+    r = rng.random()
+    if r < heavy_prob:
+        return round(rng.uniform(8.0, 14.5), 1)
+    if r < heavy_prob + 0.35:
+        return round(rng.uniform(4.1, 7.5), 1)
+    return round(rng.uniform(1.0, 4.0), 1)
+
+
+def _v2_priority(rng: random.Random) -> str:
+    return rng.choices(
+        ["STANDARD", "URGENT", "CRITICAL"],
+        weights=[0.30, 0.35, 0.35],
+        k=1,
+    )[0]
+
+
+def _v2_surge(
+    rng: random.Random,
+    radius: float,
+    max_ticks: int,
+    *,
+    warn_lo: int = 8,
+    warn_hi: int = 40,
+) -> dict[str, Any]:
+    warn = rng.randint(warn_lo, warn_hi)
+    start = warn + 10
+    end = min(max_ticks - 5, start + rng.randint(38, 55))
+    if end <= start:
+        end = start + 20
+        warn = max(0, end - 10 - 30)
+        start = warn + 10
+    return {
+        "warn_tick": warn,
+        "start_tick": start,
+        "end_tick": end,
+        "surge_radius": round(radius + rng.uniform(20.0, 45.0), 1),
+    }
+
+
+def _v2_nfz_between_hubs(
+    rng: random.Random,
+    hubs: Sequence[dict[str, Any]],
+    max_ticks: int,
+    zone_id: str = "NFZ-1",
+) -> dict[str, Any]:
+    radius = round(rng.uniform(65.0, 95.0), 1)
+    if len(hubs) >= 2:
+        h1, h2 = rng.sample(list(hubs), 2)
+        mx = 0.5 * (_clamp_coord(h1["x"]) + _clamp_coord(h2["x"]))
+        my = 0.5 * (_clamp_coord(h1["y"]) + _clamp_coord(h2["y"]))
+        mx += rng.uniform(-35.0, 35.0)
+        my += rng.uniform(-35.0, 35.0)
+    elif hubs:
+        h = hubs[0]
+        ang = rng.uniform(0.0, 2.0 * math.pi)
+        mx = h["x"] + math.cos(ang) * rng.uniform(120.0, 240.0)
+        my = h["y"] + math.sin(ang) * rng.uniform(120.0, 240.0)
+    else:
+        mx = rng.uniform(250.0, 750.0)
+        my = rng.uniform(250.0, 750.0)
+    margin = radius + 40.0
+    mx = max(margin, min(MAX_MAP_SIZE - margin, mx))
+    my = max(margin, min(MAX_MAP_SIZE - margin, my))
+    warn = rng.randint(8, 35)
+    start = warn + 15
+    end = min(max_ticks + 5, start + rng.randint(45, 70))
+    if end <= start:
+        end = start + 40
+    return {
+        "id": zone_id,
+        "x": round(mx, 1),
+        "y": round(my, 1),
+        "radius": radius,
+        "warn_tick": warn,
+        "start_tick": start,
+        "end_tick": end,
+    }
+
+
+def _generate_v2_easy_curriculum_scenario(seed: int) -> dict[str, Any]:
+    """V2 easy curriculum: single hub, short horizon, mixed/heavy-capable."""
+    rng = random.Random(int(seed) * 10 + 5)
+    max_ticks = 48
+    hub = {
+        "id": "H1",
+        "name": "Hub 1",
+        "x": round(rng.uniform(350.0, 650.0), 1),
+        "y": round(rng.uniform(350.0, 650.0), 1),
+        "charge_pads": 2,
+    }
+    budget = rng.choice([340, 380, 420])
+    max_fleet_size = 3
+    default_fleet = [
+        {"drone_class": "SCOUT", "home_hub": "H1"},
+        {"drone_class": "RUNNER", "home_hub": "H1"},
+        {"drone_class": "HEAVY", "home_hub": "H1"},
+    ]
+    order_count = rng.randint(8, 12)
+    orders: list[dict[str, Any]] = []
+    for idx in range(order_count):
+        theta = rng.uniform(0.0, 2.0 * math.pi)
+        radius = rng.uniform(55.0, 220.0)
+        ox = _clamp_coord(hub["x"] + math.cos(theta) * radius)
+        oy = _clamp_coord(hub["y"] + math.sin(theta) * radius)
+        deadline = rng.randint(24, 42)
+        orders.append(
+            {
+                "id": f"O{idx + 1:03d}",
+                "x": ox,
+                "y": oy,
+                "hub_id": "H1",
+                "origin_hub_id": "H1",
+                "weight": _v2_order_weight(rng, heavy_prob=0.30),
+                "priority": _v2_priority(rng),
+                "spawn_tick": 0,
+                "deadline_tick": deadline,
+                "expire_tick": deadline + rng.randint(8, 16),
+                "base_reward": round(rng.uniform(85.0, 200.0), 1),
+                "perishable": False,
+                "decay_rate": 0.0,
+            }
+        )
+    wind_vx = round(rng.uniform(-2.0, 2.0), 1)
+    wind_vy = round(rng.uniform(-2.0, 2.0), 1)
+    return {
+        "id": f"gen_v2_easy_{seed}",
+        "name": f"V2 Easy Curriculum {seed}",
+        "biome": "valley",
+        "description": "V2 easy curriculum scenario (single hub, heavy-capable).",
+        "seed": int(seed),
+        "max_ticks": max_ticks,
+        "fleet_budget": int(budget),
+        "max_fleet_size": max_fleet_size,
+        "default_fleet": default_fleet,
+        "hubs": [hub],
+        "storms": [],
+        "wind_schedule": [{"tick": 0, "vx": wind_vx, "vy": wind_vy}],
+        "no_fly_zones": [],
+        "hub_blackouts": [],
+        "recon_zones": [],
+        "orders": orders,
+        "hidden_orders": [],
+    }
+
+
+def _generate_v2_medium_curriculum_scenario(seed: int) -> dict[str, Any]:
+    """V2 medium curriculum: two hubs, storm-over-hub, early NFZ, recon."""
+    rng = random.Random(int(seed) * 10 + 13)
+    max_ticks = 120
+    hubs = _pick_hubs(rng, 2)
+    budget = rng.randint(540, 720)
+    max_fleet_size = 5
+    default_fleet = _make_default_fleet(rng, hubs, budget, max_fleet_size)
+    storm = _make_storms(rng, max_ticks)[0]
+    if rng.random() < 0.7:
+        hub = hubs[rng.randrange(len(hubs))]
+        ang = rng.uniform(0.0, 2.0 * math.pi)
+        off = rng.uniform(0.0, float(storm["radius"]) * 0.3)
+        storm["x"] = _clamp_coord(hub["x"] + math.cos(ang) * off)
+        storm["y"] = _clamp_coord(hub["y"] + math.sin(ang) * off)
+        storm["vx"] = round(rng.uniform(-0.5, 0.5), 2)
+        storm["vy"] = round(rng.uniform(-0.5, 0.5), 2)
+    storm["surges"] = [
+        _v2_surge(rng, float(storm["radius"]), max_ticks, warn_lo=10, warn_hi=30)
+    ]
+    nfz = _v2_nfz_between_hubs(rng, hubs, max_ticks)
+    zone_hub = hubs[rng.randrange(len(hubs))]
+    z_ang = rng.uniform(0.0, 2.0 * math.pi)
+    z_dist = rng.uniform(120.0, 240.0)
+    zone_radius = round(rng.uniform(65.0, 95.0), 1)
+    zone = {
+        "id": "R1",
+        "x": _clamp_coord(zone_hub["x"] + math.cos(z_ang) * z_dist),
+        "y": _clamp_coord(zone_hub["y"] + math.sin(z_ang) * z_dist),
+        "radius": zone_radius,
+        "active_tick": rng.randint(0, 12),
+        "expire_tick": min(220, max_ticks - 10 + rng.randint(70, 95)),
+    }
+    hidden_orders: list[dict[str, Any]] = []
+    hidden_count = rng.randint(3, 5)
+    for idx in range(hidden_count):
+        theta = rng.uniform(0.0, 2.0 * math.pi)
+        dist = rng.uniform(0.0, zone_radius * 0.8)
+        ox = _clamp_coord(zone["x"] + math.cos(theta) * dist)
+        oy = _clamp_coord(zone["y"] + math.sin(theta) * dist)
+        hub_id = _nearest_hub_id(hubs, ox, oy)
+        perishable = rng.random() < 0.20
+        deadline = rng.randint(30, 48)
+        hidden_orders.append(
+            {
+                "id": f"HO{idx + 1:03d}",
+                "recon_zone_id": "R1",
+                "x": ox,
+                "y": oy,
+                "hub_id": hub_id,
+                "origin_hub_id": hub_id,
+                "weight": _v2_order_weight(rng, heavy_prob=0.25),
+                "priority": _v2_priority(rng),
+                "rel_deadline": deadline,
+                "rel_expire": deadline + rng.randint(20, 35),
+                "base_reward": round(rng.uniform(85.0, 220.0), 1),
+                "perishable": perishable,
+                "decay_rate": (
+                    round(rng.uniform(0.020, 0.028), 3)
+                    if perishable
+                    else 0.0
+                ),
+            }
+        )
+    order_count = rng.randint(24, 32)
+    orders: list[dict[str, Any]] = []
+    hub_ids = [h["id"] for h in hubs]
+    last_spawn = max(0, max_ticks - 40)
+    for idx in range(order_count):
+        hub = hubs[rng.randrange(len(hubs))]
+        if rng.random() < 0.65:
+            theta = rng.uniform(0.0, 2.0 * math.pi)
+            radius = rng.uniform(45.0, 260.0)
+            ox = _clamp_coord(hub["x"] + math.cos(theta) * radius)
+            oy = _clamp_coord(hub["y"] + math.sin(theta) * radius)
+        else:
+            ox = _clamp_coord(rng.uniform(40.0, 960.0))
+            oy = _clamp_coord(rng.uniform(40.0, 960.0))
+        hub_id = hub["id"] if idx < 4 else rng.choice(hub_ids)
+        spawn = 0 if idx < 4 else rng.randint(0, last_spawn)
+        deadline_span = rng.randint(24, 48)
+        perishable = rng.random() < 0.25
+        orders.append(
+            {
+                "id": f"O{idx + 1:03d}",
+                "x": ox,
+                "y": oy,
+                "hub_id": hub_id,
+                "origin_hub_id": hub_id,
+                "weight": _v2_order_weight(rng, heavy_prob=0.30),
+                "priority": _v2_priority(rng),
+                "spawn_tick": spawn,
+                "deadline_tick": spawn + deadline_span,
+                "expire_tick": spawn + deadline_span + rng.randint(20, 35),
+                "base_reward": round(rng.uniform(85.0, 220.0), 1),
+                "perishable": perishable,
+                "decay_rate": (
+                    round(rng.uniform(0.020, 0.028), 3)
+                    if perishable
+                    else 0.0
+                ),
+            }
+        )
+    orders.sort(key=lambda o: (int(o["spawn_tick"]), o["id"]))
+    for idx, order in enumerate(orders, start=1):
+        order["id"] = f"O{idx:03d}"
+    return {
+        "id": f"gen_v2_medium_{seed}",
+        "name": f"V2 Medium Curriculum {seed}",
+        "biome": "coastal_gale",
+        "description": "V2 medium curriculum (storm-over-hub, NFZ, recon, heavy).",
+        "seed": int(seed),
+        "max_ticks": max_ticks,
+        "fleet_budget": int(budget),
+        "max_fleet_size": max_fleet_size,
+        "default_fleet": default_fleet,
+        "hubs": hubs,
+        "storms": [storm],
+        "wind_schedule": _make_wind_schedule(rng, max_ticks),
+        "no_fly_zones": [nfz],
+        "hub_blackouts": [],
+        "recon_zones": [zone],
+        "orders": orders,
+        "hidden_orders": hidden_orders,
+    }
+
+
+def generate_v2_scenario(seed: int) -> dict[str, Any]:
+    """Targeted v2 domain-randomization profile for training/stress tests.
+
+    Preserves the base `generate_scenario(seed)` RNG stream for all existing
+    seeds; applies deterministic targeted edits for v2 training scenarios:
+    storm-over-hub/pad with early surge, hub-to-hub NFZ mid-route warning,
+    recon zone with hidden orders, and guaranteed heavy-cargo orders.
+    """
+    scenario = generate_scenario(seed)
+    rng = random.Random(int(seed) * 1_000_003 + 977)
+    max_ticks = int(scenario.get("max_ticks", 240))
+    hubs = scenario["hubs"]
+
+    storms = scenario.get("storms", [])
+    if storms:
+        storm = storms[0]
+        storm["surges"] = []
+        if rng.random() < 0.75:
+            hub = hubs[rng.randrange(len(hubs))]
+            ang = rng.uniform(0.0, 2.0 * math.pi)
+            off = rng.uniform(0.0, float(storm["radius"]) * 0.3)
+            storm["x"] = _clamp_coord(hub["x"] + math.cos(ang) * off)
+            storm["y"] = _clamp_coord(hub["y"] + math.sin(ang) * off)
+            storm["vx"] = round(rng.uniform(-0.5, 0.5), 2)
+            storm["vy"] = round(rng.uniform(-0.5, 0.5), 2)
+        elif len(hubs) >= 2:
+            h1, h2 = rng.sample(hubs, 2)
+            storm["x"] = _clamp_coord(
+                0.5 * (h1["x"] + h2["x"]) + rng.uniform(-25.0, 25.0)
+            )
+            storm["y"] = _clamp_coord(
+                0.5 * (h1["y"] + h2["y"]) + rng.uniform(-25.0, 25.0)
+            )
+        storm["surges"] = [
+            _v2_surge(rng, float(storm["radius"]), max_ticks)
+        ]
+
+    nfzs = scenario.get("no_fly_zones", [])
+    if nfzs:
+        zone = nfzs[0]
+        replacement = _v2_nfz_between_hubs(
+            rng, hubs, max_ticks, zone_id=str(zone["id"])
+        )
+        zone.update(replacement)
+    else:
+        nfzs.append(_v2_nfz_between_hubs(rng, hubs, max_ticks))
+    scenario["no_fly_zones"] = nfzs
+
+    recon = scenario.get("recon_zones", [])
+    hidden_orders = scenario.get("hidden_orders", [])
+    visible_orders = scenario.get("orders", [])
+    if recon:
+        zone = recon[0]
+        zone["active_tick"] = min(
+            int(zone.get("active_tick", 0)), rng.randint(0, 15)
+        )
+        zone["expire_tick"] = max(
+            int(zone.get("expire_tick", max_ticks - 10)),
+            int(zone["active_tick"]) + 90,
+        )
+    else:
+        hub = hubs[rng.randrange(len(hubs))]
+        ang = rng.uniform(0.0, 2.0 * math.pi)
+        dist = rng.uniform(120.0, 240.0)
+        radius = round(rng.uniform(70.0, 105.0), 1)
+        active_tick = rng.randint(0, 15)
+        zone = {
+            "id": "R1",
+            "x": _clamp_coord(hub["x"] + math.cos(ang) * dist),
+            "y": _clamp_coord(hub["y"] + math.sin(ang) * dist),
+            "radius": radius,
+            "active_tick": active_tick,
+            "expire_tick": min(220, active_tick + rng.randint(150, 185)),
+        }
+        n_add = rng.randint(5, 8)
+        n_add = max(0, min(n_add, 205 - len(visible_orders) - len(hidden_orders)))
+        if n_add > 0 and len(visible_orders) > n_add + 4:
+            visible_orders = visible_orders[:-n_add]
+            scenario["orders"] = visible_orders
+            for idx in range(n_add):
+                theta = rng.uniform(0.0, 2.0 * math.pi)
+                d = rng.uniform(0.0, radius * 0.8)
+                ox = _clamp_coord(zone["x"] + math.cos(theta) * d)
+                oy = _clamp_coord(zone["y"] + math.sin(theta) * d)
+                hub_id = _nearest_hub_id(hubs, ox, oy)
+                heavy = rng.random() < 0.30
+                weight = (
+                    round(rng.uniform(8.0, 12.0), 1)
+                    if heavy
+                    else round(rng.uniform(1.0, 4.0), 1)
+                )
+                priority = _v2_priority(rng)
+                perishable = rng.random() < 0.25
+                deadline = rng.randint(30, 48)
+                hidden_orders.append(
+                    {
+                        "id": f"HO{idx + 1:03d}",
+                        "recon_zone_id": zone["id"],
+                        "x": ox,
+                        "y": oy,
+                        "hub_id": hub_id,
+                        "origin_hub_id": hub_id,
+                        "weight": weight,
+                        "priority": priority,
+                        "rel_deadline": deadline,
+                        "rel_expire": deadline + rng.randint(20, 35),
+                        "base_reward": round(rng.uniform(85.0, 220.0), 1),
+                        "perishable": perishable,
+                        "decay_rate": (
+                            round(rng.uniform(0.020, 0.028), 3)
+                            if perishable
+                            else 0.0
+                        ),
+                    }
+                )
+            scenario["hidden_orders"] = hidden_orders
+        recon = [zone]
+    scenario["recon_zones"] = recon
+    all_orders = visible_orders + hidden_orders
+    heavy_count = sum(
+        1
+        for order in all_orders
+        if float(order.get("weight", 0.0)) > float(DRONE_SPECS["RUNNER"]["max_payload"])
+    )
+    if all_orders and heavy_count / len(all_orders) < 0.28:
+        need = int(math.ceil(0.28 * len(all_orders))) - heavy_count
+        pool = [
+            order
+            for order in visible_orders
+            if float(order.get("weight", 0.0))
+            <= float(DRONE_SPECS["RUNNER"]["max_payload"])
+        ]
+        rng.shuffle(pool)
+        for order in pool[: max(0, need)]:
+            order["weight"] = round(rng.uniform(8.0, 14.5), 1)
+    early_orders = [
+        order for order in visible_orders if int(order.get("spawn_tick", 0)) <= 5
+    ]
+    if early_orders and all(
+        float(order.get("weight", 0.0))
+        <= float(DRONE_SPECS["RUNNER"]["max_payload"])
+        for order in early_orders
+    ):
+        early_orders[0]["weight"] = round(rng.uniform(8.0, 14.0), 1)
+    if hidden_orders and rng.random() < 0.7:
+        hidden_orders[0]["weight"] = round(
+            max(float(hidden_orders[0].get("weight", 0.0)), rng.uniform(8.0, 12.0)), 1
+        )
+    scenario["description"] = "V2 randomized training scenario with targeted hazards."
+    return scenario
+
+
+def generate_v2_curriculum_scenario(seed: int, level: int) -> dict[str, Any]:
+    """Deterministic v2 curriculum: 0=easy, 1=medium, 2+=targeted full."""
+    lvl = int(level)
+    if lvl <= 0:
+        return _generate_v2_easy_curriculum_scenario(seed)
+    if lvl == 1:
+        return _generate_v2_medium_curriculum_scenario(seed)
+    return generate_v2_scenario(seed)
+
+
+def generate_v2_stress_scenarios() -> list[dict[str, Any]]:
+    """Fixed v2 stress evaluation suite (separate from validation seeds)."""
+    return [generate_v2_scenario(seed) for seed in V2_STRESS_SEEDS]
+
+
+def draft_mix_mode(seed: int) -> str:
+    """Deterministic 50/25/25 no-heavy / mixed-heavy / heavy-heavy assignment."""
+    mod = int(seed) % 4
+    if mod in (0, 1):
+        return "v1_no_heavy"
+    if mod == 2:
+        return "mixed_heavy"
+    return "heavy_heavy"
+
+
+def _draft_config_from_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "hubs": copy.deepcopy(list(scenario.get("hubs", []))),
+        "fleet_budget": int(scenario.get("fleet_budget", 1000)),
+        "max_fleet_size": int(scenario.get("max_fleet_size", 14)),
+        "drone_specs": {
+            drone_class: dict(DRONE_SPECS[drone_class])
+            for drone_class in ("SCOUT", "RUNNER", "HEAVY")
+        },
+    }
+
+
+def _feasible_draft_compositions(
+    budget: int, max_size: int
+) -> list[tuple[int, int, int]]:
+    costs = {
+        dc: int(DRONE_SPECS[dc]["cost"])
+        for dc in ("SCOUT", "RUNNER", "HEAVY")
+    }
+    out: list[tuple[int, int, int]] = []
+    for s in range(max_size + 1):
+        for r in range(max_size - s + 1):
+            for h in range(max_size - s - r + 1):
+                total = s + r + h
+                if total < 1 or total > max_size:
+                    continue
+                cost = s * costs["SCOUT"] + r * costs["RUNNER"] + h * costs["HEAVY"]
+                if cost <= budget:
+                    out.append((s, r, h))
+    return out
+
+
+def sample_training_draft(
+    scenario: dict[str, Any],
+    seed: int | None = None,
+    *,
+    mode: str | None = None,
+) -> list[dict[str, str]] | None:
+    """Training-only deterministic mixed/heavy fleet draft sampler.
+
+    Mode mix by scenario seed mod 4: 0,1 -> v1 no-heavy recruiter draft;
+    2 -> mixed heavy (1-2 HEAVY); 3 -> heavy-heavy (>=50% HEAVY where
+    feasible). All returned drafts are validated within budget/max size.
+    """
+    if not isinstance(scenario, dict):
+        return None
+    seed_value = int(scenario.get("seed", 0) if seed is None else seed)
+    chosen_mode = str(mode) if mode is not None else draft_mix_mode(seed_value)
+    config = _draft_config_from_scenario(scenario)
+    hubs = config["hubs"]
+    if not hubs:
+        return None
+    budget = int(config["fleet_budget"])
+    max_size = int(config["max_fleet_size"])
+    if chosen_mode == "v1_no_heavy":
+        return recruit_fleet(config)
+    feasible = _feasible_draft_compositions(budget, max_size)
+    if not feasible:
+        return recruit_fleet(config)
+    if chosen_mode == "mixed_heavy":
+        pool = [
+            (s, r, h) for s, r, h in feasible if 1 <= h <= 2 and s + r >= 1
+        ]
+        if not pool:
+            pool = [(s, r, h) for s, r, h in feasible if h >= 1 and s + r >= 1]
+    elif chosen_mode == "heavy_heavy":
+        pool = [
+            (s, r, h)
+            for s, r, h in feasible
+            if h >= 2 and h * 2 >= (s + r + h)
+        ]
+        if not pool:
+            pool = [(s, r, h) for s, r, h in feasible if h >= 2]
+        if not pool:
+            pool = [(s, r, h) for s, r, h in feasible if h >= 1 and s + r >= 1]
+    else:
+        pool = []
+    if not pool:
+        return recruit_fleet(config)
+    max_total = max(s + r + h for s, r, h in pool)
+    shortlist = sorted(
+        (
+            (s, r, h)
+            for s, r, h in pool
+            if s + r + h >= max_total - 1
+        ),
+        key=lambda counts: (
+            counts[0] + counts[1] + counts[2],
+            counts[2],
+            counts[0],
+            counts[1],
+        ),
+        reverse=True,
+    )
+    rng = random.Random(
+        seed_value * 1_000_003 + {"mixed_heavy": 31, "heavy_heavy": 67}.get(chosen_mode, 11)
+    )
+    counts = shortlist[rng.randrange(len(shortlist))]
+    recruiter = FleetRecruiter()
+    allocations = recruiter.hub_allocations(config, sum(counts))
+    for sequence in allocations:
+        draft = recruiter.build_draft(config, counts, sequence)
+        if not draft:
+            continue
+        _, errors = validate_fleet_draft(
+            draft,
+            fleet_budget=budget,
+            max_fleet_size=max_size,
+            known_hub_ids={str(h["id"]) for h in hubs},
+        )
+        if not errors:
+            return draft
+    return recruit_fleet(config)
 
 
 def train_seed(index: int) -> int:

@@ -8,11 +8,17 @@ from skyfleet.validator import validate_fleet_draft
 from rl.env import TrainingEnv
 from rl.scenario_gen import (
     TRAIN_SEED_BASE,
+    V2_STRESS_SEEDS,
     VALIDATION_SEEDS,
+    draft_mix_mode,
     generate_curriculum_scenario,
     generate_scenario,
     generate_train_batch,
+    generate_v2_curriculum_scenario,
+    generate_v2_scenario,
+    generate_v2_stress_scenarios,
     generate_validation_scenarios,
+    sample_training_draft,
     train_seed,
     validation_seed,
 )
@@ -214,6 +220,180 @@ class TestScenarioGen(unittest.TestCase):
                     for order in scenario["orders"]
                 )
             )
+
+
+    def test_v2_profile_targeted_domain_randomization(self) -> None:
+        import math
+
+        self.assertEqual(len(V2_STRESS_SEEDS), 8)
+        suite_a = generate_v2_stress_scenarios()
+        suite_b = generate_v2_stress_scenarios()
+        self.assertEqual(suite_a, suite_b)
+        self.assertEqual(
+            [s["seed"] for s in suite_a], list(V2_STRESS_SEEDS)
+        )
+        a = generate_v2_scenario(4242)
+        b = generate_v2_scenario(4242)
+        self.assertEqual(a, b)
+        self.assertTrue(REQUIRED_KEYS.issubset(a.keys()))
+
+        seeds = list(V2_STRESS_SEEDS) + list(range(4))
+        storm_hub_hits = 0
+        early_nfz = 0
+        recon_ready = 0
+        heavy_ok = 0
+        for seed in seeds:
+            sc = generate_v2_scenario(seed)
+            self.assertEqual(len(sc["storms"]), len(sc["storms"]))
+            self.assertTrue(sc["storms"], seed)
+            self.assertTrue(
+                any(
+                    sg["warn_tick"] <= 40
+                    for storm in sc["storms"]
+                    for sg in storm.get("surges", [])
+                ),
+                seed,
+            )
+            storms = sc["storms"]
+            hubs = sc["hubs"]
+            if any(
+                math.hypot(h["x"] - s["x"], h["y"] - s["y"])
+                <= float(s["radius"])
+                for h in hubs
+                for s in storms
+            ):
+                storm_hub_hits += 1
+            self.assertTrue(sc["no_fly_zones"], seed)
+            if sc["no_fly_zones"][0]["warn_tick"] <= 45:
+                early_nfz += 1
+            self.assertTrue(sc["recon_zones"], seed)
+            self.assertTrue(sc["hidden_orders"], seed)
+            if sc["hidden_orders"]:
+                recon_ready += 1
+            all_orders = sc["orders"] + sc["hidden_orders"]
+            self.assertTrue(145 <= len(all_orders) <= 205, seed)
+            ids = [o["id"] for o in all_orders]
+            self.assertEqual(len(ids), len(set(ids)), seed)
+            heavy = [
+                o
+                for o in all_orders
+                if float(o["weight"]) > 7.5
+            ]
+            if len(heavy) / len(all_orders) >= 0.27:
+                heavy_ok += 1
+            hub_ids = {h["id"] for h in hubs}
+            recon_ids = {rz["id"] for rz in sc["recon_zones"]}
+            for order in sc["orders"]:
+                self.assertIn(order["hub_id"], hub_ids)
+                self.assertGreater(order["deadline_tick"], order["spawn_tick"])
+                self.assertGreater(order["expire_tick"], order["deadline_tick"])
+            for order in sc["hidden_orders"]:
+                self.assertIn(order["hub_id"], hub_ids)
+                self.assertIn(order["recon_zone_id"], recon_ids)
+                self.assertGreater(order["rel_expire"], order["rel_deadline"])
+            _, errors = validate_fleet_draft(
+                sc["default_fleet"],
+                fleet_budget=sc["fleet_budget"],
+                max_fleet_size=sc["max_fleet_size"],
+                known_hub_ids=hub_ids,
+            )
+            self.assertEqual(errors, [], seed)
+            engine = SimulationEngine(copy.deepcopy(sc), record_replay=False)
+            for _ in range(3):
+                engine.step([])
+        self.assertGreater(storm_hub_hits, 0)
+        self.assertGreaterEqual(early_nfz, len(seeds) - 1)
+        self.assertEqual(recon_ready, len(seeds))
+        self.assertGreaterEqual(heavy_ok, len(seeds) - 1)
+
+    def test_v2_curriculum_bounds_and_validity(self) -> None:
+        easy = generate_v2_curriculum_scenario(42, 0)
+        self.assertEqual(easy, generate_v2_curriculum_scenario(42, 0))
+        self.assertEqual(easy["max_ticks"], 48)
+        self.assertEqual(easy["max_fleet_size"], 3)
+        self.assertIn("HEAVY", [d["drone_class"] for d in easy["default_fleet"]])
+        self.assertTrue(8 <= len(easy["orders"]) <= 12)
+        self.assertTrue(
+            any(float(o["weight"]) > 7.5 for o in easy["orders"])
+        )
+        medium = generate_v2_curriculum_scenario(42, 1)
+        self.assertEqual(medium, generate_v2_curriculum_scenario(42, 1))
+        self.assertEqual(medium["max_ticks"], 120)
+        self.assertEqual(len(medium["hubs"]), 2)
+        self.assertEqual(len(medium["storms"]), 1)
+        self.assertEqual(len(medium["no_fly_zones"]), 1)
+        self.assertEqual(len(medium["recon_zones"]), 1)
+        self.assertTrue(medium["hidden_orders"])
+        self.assertTrue(24 <= len(medium["orders"]) <= 32)
+        self.assertEqual(
+            generate_v2_curriculum_scenario(42, 2),
+            generate_v2_scenario(42),
+        )
+        for scenario in (easy, medium):
+            hub_ids = {h["id"] for h in scenario["hubs"]}
+            _, errors = validate_fleet_draft(
+                scenario["default_fleet"],
+                fleet_budget=scenario["fleet_budget"],
+                max_fleet_size=scenario["max_fleet_size"],
+                known_hub_ids=hub_ids,
+            )
+            self.assertEqual(errors, [])
+            engine = SimulationEngine(copy.deepcopy(scenario), record_replay=False)
+            for _ in range(3):
+                engine.step([])
+
+    def test_training_draft_sampler_mix_and_validity(self) -> None:
+        self.assertEqual(
+            [draft_mix_mode(seed) for seed in range(4)],
+            ["v1_no_heavy", "v1_no_heavy", "mixed_heavy", "heavy_heavy"],
+        )
+        modes = [draft_mix_mode(seed) for seed in range(100)]
+        self.assertEqual(modes.count("v1_no_heavy"), 50)
+        self.assertEqual(modes.count("mixed_heavy"), 25)
+        self.assertEqual(modes.count("heavy_heavy"), 25)
+
+        for seed in range(4):
+            scenario = generate_v2_scenario(115000 + seed)
+            draft = sample_training_draft(scenario)
+            again = sample_training_draft(scenario)
+            self.assertEqual(draft, again)
+            self.assertIsNotNone(draft)
+            assert draft is not None
+            hub_ids = {h["id"] for h in scenario["hubs"]}
+            _, errors = validate_fleet_draft(
+                draft,
+                fleet_budget=scenario["fleet_budget"],
+                max_fleet_size=scenario["max_fleet_size"],
+                known_hub_ids=hub_ids,
+            )
+            self.assertEqual(errors, [])
+            classes = [d["drone_class"] for d in draft]
+            mode = draft_mix_mode(scenario["seed"])
+            if mode == "v1_no_heavy":
+                self.assertNotIn("HEAVY", classes)
+            elif mode == "mixed_heavy":
+                self.assertIn("HEAVY", classes)
+                self.assertLessEqual(classes.count("HEAVY"), 2)
+                self.assertTrue(
+                    any(c != "HEAVY" for c in classes)
+                )
+            else:
+                self.assertGreaterEqual(classes.count("HEAVY"), 2)
+                self.assertGreaterEqual(
+                    classes.count("HEAVY") * 2, len(classes)
+                )
+        # Tiny budgets fall back gracefully to a valid draft.
+        tiny = {
+            "seed": 3,
+            "hubs": [{"id": "H1", "x": 100.0, "y": 100.0, "charge_pads": 1}],
+            "fleet_budget": 80,
+            "max_fleet_size": 2,
+            "default_fleet": [{"drone_class": "SCOUT", "home_hub": "H1"}],
+        }
+        fallback = sample_training_draft(tiny)
+        self.assertEqual(
+            [d["drone_class"] for d in fallback], ["SCOUT"]
+        )
 
 
 if __name__ == "__main__":

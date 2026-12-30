@@ -25,7 +25,11 @@ from skyfleet.scoring import aggregate_round_scores
 from skyfleet.validator import validate_fleet_draft
 
 from .env import REPO_ROOT, list_public_scenario_paths, load_scenario
-from .scenario_gen import generate_validation_scenarios, VALIDATION_SEEDS
+from .scenario_gen import (
+    VALIDATION_SEEDS,
+    generate_v2_stress_scenarios,
+    generate_validation_scenarios,
+)
 
 MAX_INIT_CPU_MS = 5000.0
 MAX_TOTAL_CPU_MS = 30000.0
@@ -445,7 +449,11 @@ def _build_scenarios(args: argparse.Namespace) -> tuple[list[dict[str, Any]], st
         for path in args.scenario:
             scenarios.append(load_scenario(path))
             labels.append("scenario")
-    if args.public or not (args.scenario or args.validation):
+    if args.public or not (
+        args.scenario
+        or args.validation
+        or getattr(args, "v2_stress", False)
+    ):
         for path in list_public_scenario_paths():
             scenarios.append(load_scenario(path))
         if not labels:
@@ -456,6 +464,9 @@ def _build_scenarios(args: argparse.Namespace) -> tuple[list[dict[str, Any]], st
             val_scenarios = val_scenarios[: args.validation_limit]
         scenarios.extend(val_scenarios)
         labels.append("validation")
+    if getattr(args, "v2_stress", False):
+        scenarios.extend(generate_v2_stress_scenarios())
+        labels.append("v2_stress")
     if not scenarios:
         raise SystemExit("No scenarios selected.")
     return scenarios, "+".join(labels)
@@ -491,6 +502,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=None,
         help="Optionally limit the number of validation scenarios.",
+    )
+    parser.add_argument(
+        "--v2-stress",
+        action="store_true",
+        help="Evaluate the fixed v2 targeted stress scenarios.",
     )
     parser.add_argument(
         "--determinism",

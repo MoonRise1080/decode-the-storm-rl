@@ -26,7 +26,7 @@ Build a controller (`SkyFleetController`) that **maximizes the official scenario
 Full planning documents:
 
 - [`docs/PLAN.md`](docs/PLAN.md) — confirmed architecture, reward design, constraints, milestones, and V2 findings/requirements.
-- [`docs/WORK-PROCESS.md`](docs/WORK-PROCESS.md) — sequential work processes (WP-01…WP-18 v1 complete; WP-19…WP-23 V2 planned).
+- [`docs/WORK-PROCESS.md`](docs/WORK-PROCESS.md) — sequential work processes (WP-01…WP-23).
 - [`docs/PROGRESS.md`](docs/PROGRESS.md) — running log of completed WPs, decisions, and test results.
 - [`AGENT.md`](AGENT.md) — agent rules, file map, and testing commands (gitignored).
 
@@ -85,8 +85,8 @@ Scores use the official scenario scale (`1000` base + up to `+60` early bonus), 
 | `scenarios/` | Four public scenario JSONs: `pub_01_valley_ops`, `pub_02_gale_corridor`, `pub_03_cold_chain_surge`, `pub_04_frontier_relay`. |
 | `viewer/` | Offline Viewer v2 replay console and sprite assets. |
 | `docs/` | Planning documents, progress log, and original game references (`API_REFERENCE.md`, `RULES_AND_SCORING.md`, `DEBUGGING_AND_TOOLING.md`). |
-| `rl/` | RL/planning package: implemented forward model, training env wrapper, scenario generator (with easy/medium curriculum scenarios), reward module, evaluation harness, candidate generator/masking, motion planner, task scheduler, config-only tick-0 fleet recruiter (`recruiter.py`), runtime controller (loads `rl/weights/policy.npz` when present with battery-safe top-K masked policy selection and rule-based fallback), deterministic feature encoder (`features.py`, `FEATURE_VERSION=2`), NumPy policy/value network (`policy.py`), PyTorch masked PPO training pipeline (`train.py`, curriculum + best-checkpoint export), and runtime weight format utilities (`weights/`). |
-| `training/` | Training artifacts: final checkpoints `training/checkpoints/{policy.pt,best_policy.pt}` and `training/logs/metrics.jsonl`, plus preserved WP-16 experiment checkpoints/logs under `training/checkpoints/wp16_run{3,4}/` and `training/logs/wp16_run{3,4}/`. Runtime weights `rl/weights/policy.npz` are exported from the WP-16 run4 best checkpoint. |
+| `rl/` | RL/planning package: implemented forward model, training env wrapper, scenario generator (v1 easy/medium curriculum + v2 targeted `generate_v2_scenario`/`generate_v2_curriculum_scenario`/`generate_v2_stress_scenarios` and training-only 50/25/25 draft sampler), reward module, evaluation harness, candidate generator/masking, motion planner, task scheduler, config-only tick-0 fleet recruiter (`recruiter.py`), runtime controller (loads `rl/weights/policy.npz` when present with battery-safe top-K masked policy selection and rule-based fallback), deterministic feature encoder (`features.py`, `FEATURE_VERSION=3`, schema `v2` with storm/surge exposure, reserve/alternate-pad reachability, NFZ route signals, recon payload-fit, and heavy-role features), NumPy policy/value network (`policy.py`, metadata includes `feature_schema="v2"`), PyTorch masked PPO training pipeline (`train.py`, curriculum + `--v2-domain-randomization` + best-checkpoint export), and runtime weight format utilities (`weights/`). Archived v1 run4 weights are at `rl/weights/archive/v1_policy.npz`. |
+| `training/` | Training artifacts: checkpoints `training/checkpoints/{policy.pt,best_policy.pt}` and `training/logs/metrics.jsonl`, preserved v1 run4 archive under `training/archive/v1_wp16_run4/`, and experiment checkpoints/logs under `training/checkpoints/wp16_run{3,4}/` and `training/logs/wp16_run{3,4}/`. Runtime weights are exported to `rl/weights/policy.npz`. |
 | `tests/` | Implemented `unittest` tests covering utilities, forward model, env, scenario generator, rewards, evaluation, candidates, motion planner, scheduler, controller, policy/weights, PPO training, recruiter, and edge-case hardening. |
 | `Decode_the_Storm_Final_Round_Guide.pdf` | Original event guide PDF. |
 
@@ -134,16 +134,18 @@ venv/bin/python -m rl.eval --public
 venv/bin/python -m rl.eval --validation --validation-limit 4
 venv/bin/python -m rl.eval --public --strict-runtime --determinism
 venv/bin/python -m rl.eval --validation --strict-runtime --determinism
+venv/bin/python -m rl.eval --v2-stress --strict-runtime --determinism
 
 # Masked PPO training CLI (--smoke uses a tiny synthetic scenario)
 venv/bin/python -m rl.train --smoke
 venv/bin/python -m rl.train --curriculum --help
+venv/bin/python -m rl.train --v2-domain-randomization --help
 venv/bin/python -m rl.train --help
 ```
 
 Note: `run.py --all` executes the controller unsandboxed, while `run.py --check` applies the original event sandbox and import whitelist. Since only CPU limits matter for this project, `--check` is optional once the controller imports local `rl/` modules or uses NumPy weight loading.
 
-## V2 Roadmap (Planned)
+## V2 Roadmap
 
 Confirmed v2 findings and WPs are documented in [`docs/PLAN.md`](docs/PLAN.md) section 3.6 and [`docs/WORK-PROCESS.md`](docs/WORK-PROCESS.md):
 
@@ -151,4 +153,4 @@ Confirmed v2 findings and WPs are documented in [`docs/PLAN.md`](docs/PLAN.md) s
 - **NFZ routing:** NFZs stay hard-avoided; mid-route NFZ warnings/activation trigger immediate forward tangent course correction instead of backtracking toward pickup.
 - **Recon continuation:** after scanning, recon-capable drones evaluate payload fit and conservative energy/reserve to pick up revealed packages and deliver before charging/returning.
 - **Adaptive recruiter + heavy soft guarantee:** recruit `HEAVY` when a valid heavy-inclusive draft fits budget/max size; train/evaluate mixed fleets.
-- **WPs:** WP-19 initial retrained v2 weights first, then WP-20 storm/NFZ route planner, WP-21 mission scheduler/recon continuation, WP-22 adaptive recruiter v2, WP-23 alignment retrain/hardening/final acceptance.
+- **WPs:** WP-19 v2 feature schema/initial retrained weights, WP-20 storm/NFZ route planner, WP-21 mission scheduler/recon continuation, WP-22 adaptive recruiter v2, WP-23 alignment retrain/hardening/final acceptance.

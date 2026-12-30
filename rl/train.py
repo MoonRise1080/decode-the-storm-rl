@@ -19,6 +19,12 @@ global features, old value, reward, done, and ragged per-drone decisions
 During PPO updates candidate matrices are padded per minibatch; masked logits
 are excluded from softmax/entropy and per-tick joint log-probs are summed over
 the tick's sequential per-drone decisions before computing the clipped ratio.
+
+Optional `TrainConfig.v2_domain_randomization` (`--v2-domain-randomization`)
+uses the targeted v2 scenario generator and the training-only deterministic
+50/25/25 no-heavy/mixed-heavy/heavy-heavy fleet draft sampler for training and
+validation-side evaluation; runtime recruiter selection is unchanged until
+WP-22.
 """
 
 from __future__ import annotations
@@ -63,6 +69,9 @@ from .scenario_gen import (
     VALIDATION_SEED_COUNT,
     generate_curriculum_scenario,
     generate_scenario,
+    generate_v2_curriculum_scenario,
+    generate_v2_scenario,
+    sample_training_draft,
     train_seed,
     validation_seed,
 )
@@ -87,6 +96,7 @@ class TrainConfig:
     curriculum: bool = False
     curriculum_easy_end: float = 0.3
     curriculum_medium_end: float = 0.6
+    v2_domain_randomization: bool = False
 
     gamma: float = 0.997
     gae_lambda: float = 0.95
@@ -598,10 +608,12 @@ class RolloutCollector:
         *,
         device: str | torch.device = "cpu",
         reward_config: RewardConfig | None = None,
+        fleet_draft_sampler: Any | None = None,
     ) -> None:
         self.policy = policy
         self.device = torch.device(device)
         self.reward_config = reward_config or RewardConfig()
+        self.fleet_draft_sampler = fleet_draft_sampler
 
     def _select_index(
         self,
@@ -641,12 +653,23 @@ class RolloutCollector:
         """Run one full scenario episode and return its rollout buffer."""
         env = TrainingEnv(scenario)
         env.reset(seed=seed)
-        if fleet_draft is None:
+        if fleet_draft is None and self.fleet_draft_sampler is not None:
+            draft_seed = (
+                int(seed)
+                if seed is not None
+                else int(scenario.get("seed", 0))
+            )
+            draft = self.fleet_draft_sampler(scenario, draft_seed)
+        elif fleet_draft is None:
             draft = SkyFleetController(env.init_config).select_fleet(
                 env.init_config
             )
         else:
             draft = fleet_draft
+        if draft is None:
+            draft = SkyFleetController(env.init_config).select_fleet(
+                env.init_config
+            )
         obs = env.reset(seed=seed, fleet_draft=draft)
         controller = SkyFleetController(env.init_config)
         predictor = controller.predictor
@@ -1082,10 +1105,14 @@ def evaluate_policy_torch(
     device: str | torch.device = "cpu",
     deterministic: bool = True,
     reward_config: RewardConfig | None = None,
+    fleet_draft_sampler: Any | None = None,
 ) -> dict[str, Any]:
     """Evaluate a TorchPolicy deterministically on fixed scenarios."""
     collector = RolloutCollector(
-        policy, device=device, reward_config=reward_config
+        policy,
+        device=device,
+        reward_config=reward_config,
+        fleet_draft_sampler=fleet_draft_sampler,
     )
     results: list[dict[str, Any]] = []
     policy.eval()
@@ -1169,8 +1196,14 @@ def train(
     shuffle_rng = np.random.default_rng(int(cfg.seed) + 1)
     sample_generator = torch.Generator(device=device)
     sample_generator.manual_seed(int(cfg.seed))
+    draft_sampler = (
+        sample_training_draft if cfg.v2_domain_randomization else None
+    )
     collector = RolloutCollector(
-        net, device=device, reward_config=reward_config
+        net,
+        device=device,
+        reward_config=reward_config,
+        fleet_draft_sampler=draft_sampler,
     )
 
     checkpoint_dir = Path(cfg.checkpoint_dir)
@@ -1214,7 +1247,17 @@ def train(
             else:
                 level = curriculum_level(cfg, iteration)
                 seeds = train_scenario_seeds(cfg, iteration)
-                if level == 2:
+                if cfg.v2_domain_randomization:
+                    if level == 2:
+                        iter_scenarios = [
+                            generate_v2_scenario(seed) for seed in seeds
+                        ]
+                    else:
+                        iter_scenarios = [
+                            generate_v2_curriculum_scenario(seed, level)
+                            for seed in seeds
+                        ]
+                elif level == 2:
                     iter_scenarios = [
                         generate_scenario(seed) for seed in seeds
                     ]
@@ -1267,6 +1310,9 @@ def train(
                 "iteration": int(iteration),
                 "progress": float(progress),
                 "curriculum_level": int(level),
+                "v2_domain_randomization": bool(
+                    cfg.v2_domain_randomization
+                ),
                 "shaping_weight": float(shaping_weight),
                 "entropy_coef": float(entropy_coef),
                 "train_scenarios": int(len(iter_scenarios)),
@@ -1299,6 +1345,7 @@ def train(
                     device=device,
                     deterministic=True,
                     reward_config=reward_config,
+                    fleet_draft_sampler=draft_sampler,
                 )
                 last_eval = eval_summary
                 agg = eval_summary["aggregate"]
@@ -1485,6 +1532,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--curriculum-easy-end", type=float, default=0.3)
     parser.add_argument("--curriculum-medium-end", type=float, default=0.6)
+    parser.add_argument(
+        "--v2-domain-randomization",
+        action="store_true",
+        help=(
+            "Use targeted v2 scenario randomization and deterministic "
+            "50/25/25 no-heavy/mixed/heavy-heavy training drafts."
+        ),
+    )
     parser.add_argument("--gamma", type=float, default=0.997)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--clip-eps", type=float, default=0.2)
@@ -1538,6 +1593,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         curriculum=args.curriculum,
         curriculum_easy_end=args.curriculum_easy_end,
         curriculum_medium_end=args.curriculum_medium_end,
+        v2_domain_randomization=bool(args.v2_domain_randomization),
         gamma=args.gamma,
         gae_lambda=args.gae_lambda,
         clip_eps=args.clip_eps,
