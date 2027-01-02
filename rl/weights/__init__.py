@@ -8,6 +8,7 @@ Metadata always includes compatibility fields:
 - `format_version`: POLICY_FORMAT_VERSION
 - `arch`: POLICY_ARCH
 - `feature_version`: feature layout version (validated by `rl.policy`)
+- `feature_schema`: named feature schema, e.g. `"v2"` (validated when present)
 - `global_dim`, `drone_dim`, `candidate_dim`: feature dimensions
 - hidden sizes and activation (policy-specific, validated by `rl.policy`)
 """

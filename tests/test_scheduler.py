@@ -112,7 +112,7 @@ class TestScheduler(unittest.TestCase):
 
     def test_replans_for_new_high_priority_order(self) -> None:
         old_order = make_order(
-            "O1", 500.0, 500.0, weight=7.0, base_reward=100.0
+            "O1", 500.0, 500.0, weight=5.0, base_reward=100.0
         )
         scenario = custom_scenario(orders=[old_order])
         env, state, pred = setup(scenario)
@@ -126,7 +126,7 @@ class TestScheduler(unittest.TestCase):
             "O2",
             600.0,
             500.0,
-            weight=7.0,
+            weight=5.0,
             priority="CRITICAL",
             base_reward=200.0,
         )
@@ -141,7 +141,7 @@ class TestScheduler(unittest.TestCase):
     def test_replans_away_from_new_nfz(self) -> None:
         order_a = make_order(
             "OA",
-            900.0,
+            650.0,
             500.0,
             priority="CRITICAL",
             base_reward=200.0,

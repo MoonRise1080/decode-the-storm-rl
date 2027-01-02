@@ -17,11 +17,16 @@ from rl.eval import audit_runtime_dependencies
 from rl.features import (
     CANDIDATE_DIM,
     CANDIDATE_FEATURE_NAMES,
+    CANDIDATE_V2_FEATURE_NAMES,
     DRONE_DIM,
     DRONE_FEATURE_NAMES,
+    DRONE_V2_FEATURE_NAMES,
+    FEATURE_SCHEMA,
     FEATURE_VERSION,
     GLOBAL_DIM,
     GLOBAL_FEATURE_NAMES,
+    GLOBAL_V2_FEATURE_NAMES,
+    HEAVY_ORDER_WEIGHT_THRESHOLD,
     DecisionFeatures,
     candidate_matches_task,
     coerce_mask,
@@ -162,7 +167,19 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(GLOBAL_DIM, len(GLOBAL_FEATURE_NAMES))
         self.assertEqual(DRONE_DIM, len(DRONE_FEATURE_NAMES))
         self.assertEqual(CANDIDATE_DIM, len(CANDIDATE_FEATURE_NAMES))
-        self.assertEqual(FEATURE_VERSION, 2)
+        self.assertEqual(FEATURE_VERSION, 3)
+        self.assertEqual(FEATURE_SCHEMA, "v2")
+        self.assertEqual(
+            GLOBAL_FEATURE_NAMES[-len(GLOBAL_V2_FEATURE_NAMES):],
+            GLOBAL_V2_FEATURE_NAMES,
+        )
+        self.assertEqual(
+            DRONE_FEATURE_NAMES[-len(DRONE_V2_FEATURE_NAMES):],
+            DRONE_V2_FEATURE_NAMES,
+        )
+        self.assertTrue(
+            set(CANDIDATE_V2_FEATURE_NAMES).issubset(CANDIDATE_FEATURE_NAMES)
+        )
         for path in list_public_scenario_paths():
             scenario = load_scenario(path)
             env = TrainingEnv(scenario)
@@ -411,6 +428,380 @@ class TestFeatures(unittest.TestCase):
             ),
             1.0,
         )
+
+    def test_v2_storm_surge_reserve_and_nfz_features(self) -> None:
+        state = _synthetic_state()
+        state["storms"] = [
+            {
+                "id": "S1",
+                "x": 500.0,
+                "y": 500.0,
+                "vx": 1.0,
+                "vy": 0.0,
+                "radius": 50.0,
+                "base_radius": 50.0,
+                "surge_status": "WARNING",
+                "target_radius": 120.0,
+            }
+        ]
+        state["no_fly_zones"] = []
+        state["hubs"] = [
+            {
+                "id": "H1",
+                "name": "H1",
+                "x": 150.0,
+                "y": 150.0,
+                "charge_pads": 2,
+                "occupied_pads": 0,
+                "waiting_orders": 2,
+                "power_status": "ONLINE",
+                "blackout_in": None,
+                "blackout_end": None,
+            },
+            {
+                "id": "H2",
+                "name": "H2",
+                "x": 170.0,
+                "y": 160.0,
+                "charge_pads": 2,
+                "occupied_pads": 0,
+                "waiting_orders": 0,
+                "power_status": "ONLINE",
+                "blackout_in": None,
+                "blackout_end": None,
+            },
+        ]
+        state["drones"][0]["x"] = 100.0
+        state["drones"][0]["y"] = 500.0
+        state["drones"][0]["battery"] = 80.0
+        drone = state["drones"][0]
+        candidate = Candidate(
+            candidate_id="D01_R:move:surge",
+            drone_id="D01_R",
+            kind="deliver",
+            action={
+                "type": "MOVE",
+                "drone_id": "D01_R",
+                "x": 500.0,
+                "y": 610.0,
+            },
+            target_point=(500.0, 610.0),
+            eta_ticks=16,
+            valid=True,
+            metadata={"predicted_drain": 30.0, "predicted_battery": 50.0},
+        )
+        c_feat = extract_candidate_features(state, drone, candidate)
+        def c_val(name: str) -> float:
+            return float(c_feat[_feature_index(CANDIDATE_FEATURE_NAMES, name)])
+
+        self.assertEqual(c_val("target_in_storm"), 0.0)
+        self.assertEqual(c_val("target_in_surge_envelope"), 1.0)
+        self.assertEqual(c_val("route_storm_crossing"), 0.0)
+        self.assertEqual(c_val("route_surge_crossing"), 1.0)
+        self.assertGreater(c_val("route_surge_exposure_frac"), 0.0)
+        self.assertLess(c_val("route_storm_clearance_frac"), 1.0)
+        self.assertLess(c_val("route_surge_clearance_frac"), 1.0)
+        self.assertTrue(0.0 <= c_val("reserve_margin_ratio") <= 2.0)
+        self.assertTrue(0.0 <= c_val("route_energy_ratio") <= 1.0)
+
+        # Storm directly over a hub -> no safe hubs, drone in surge envelope.
+        state["storms"][0]["x"] = 150.0
+        state["storms"][0]["y"] = 150.0
+        state["storms"][0]["radius"] = 80.0
+        state["storms"][0]["base_radius"] = 80.0
+        state["storms"][0]["target_radius"] = 80.0
+        g = extract_global_features(state)
+        d = extract_drone_features(state, drone)
+        def g_val(name: str) -> float:
+            return float(g[_feature_index(GLOBAL_FEATURE_NAMES, name)])
+        def d_val(name: str) -> float:
+            return float(d[_feature_index(DRONE_FEATURE_NAMES, name)])
+
+        self.assertEqual(g_val("storm_covering_hub_frac"), 1.0)
+        self.assertEqual(g_val("storm_surge_covering_hub_frac"), 1.0)
+        self.assertEqual(g_val("safe_hub_count_frac"), 0.0)
+        self.assertEqual(g_val("storm_surge_growth_frac"), 0.0)
+        self.assertEqual(d_val("in_surge_envelope"), 0.0)
+
+        # Point inside hub while hub is inside storm envelope.
+        state["drones"][0]["x"] = 150.0
+        state["drones"][0]["y"] = 150.0
+        d_inside = extract_drone_features(state, state["drones"][0])
+        self.assertEqual(
+            float(
+                d_inside[_feature_index(DRONE_FEATURE_NAMES, "in_surge_envelope")]
+            ),
+            1.0,
+        )
+
+        # Safe alternate pads: two hubs far away become safe/reachable.
+        state["hubs"] = [
+            {
+                "id": "H1",
+                "name": "H1",
+                "x": 120.0,
+                "y": 500.0,
+                "charge_pads": 1,
+                "occupied_pads": 0,
+                "waiting_orders": 1,
+                "power_status": "ONLINE",
+                "blackout_in": None,
+                "blackout_end": None,
+            },
+            {
+                "id": "H2",
+                "name": "H2",
+                "x": 130.0,
+                "y": 520.0,
+                "charge_pads": 1,
+                "occupied_pads": 0,
+                "waiting_orders": 0,
+                "power_status": "ONLINE",
+                "blackout_in": None,
+                "blackout_end": None,
+            },
+        ]
+        state["drones"][0]["x"] = 100.0
+        state["drones"][0]["y"] = 500.0
+        state["drones"][0]["battery"] = 80.0
+        d_safe = extract_drone_features(state, state["drones"][0])
+        self.assertGreater(
+            float(
+                d_safe[_feature_index(DRONE_FEATURE_NAMES, "safe_hub_count_frac")]
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            float(
+                d_safe[_feature_index(DRONE_FEATURE_NAMES, "safe_hub_reachable")]
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            float(
+                d_safe[
+                    _feature_index(
+                        DRONE_FEATURE_NAMES, "alternate_safe_hub_reachable"
+                    )
+                ]
+            ),
+            1.0,
+        )
+
+        # Active vs warning NFZ route signals + route metadata hooks.
+        state["no_fly_zones"] = [
+            {
+                "id": "NFZ1",
+                "x": 300.0,
+                "y": 500.0,
+                "radius": 50.0,
+                "warn_tick": 5,
+                "start_tick": 20,
+                "end_tick": 80,
+                "status": "ACTIVE",
+            }
+        ]
+        nfz_candidate = Candidate(
+            candidate_id="D01_R:deliver:nfz",
+            drone_id="D01_R",
+            kind="deliver",
+            action={
+                "type": "MOVE",
+                "drone_id": "D01_R",
+                "x": 500.0,
+                "y": 500.0,
+            },
+            target_point=(500.0, 500.0),
+            eta_ticks=20,
+            valid=True,
+            metadata={
+                "route_progress_frac": 0.4,
+                "nfz_detour_active": True,
+                "nfz_tangent_side": -1.0,
+                "route_forward_progress_frac": 0.25,
+            },
+        )
+        nfz_feat = extract_candidate_features(state, drone, nfz_candidate)
+        def nfz_val(name: str) -> float:
+            return float(nfz_feat[_feature_index(CANDIDATE_FEATURE_NAMES, name)])
+
+        self.assertEqual(nfz_val("route_nfz_blocked"), 1.0)
+        self.assertEqual(nfz_val("route_active_nfz_blocked"), 1.0)
+        self.assertEqual(nfz_val("route_warning_nfz_blocked"), 0.0)
+        self.assertAlmostEqual(nfz_val("route_progress_frac"), 0.4, places=6)
+        self.assertEqual(nfz_val("nfz_detour_active"), 1.0)
+        self.assertEqual(nfz_val("nfz_tangent_side"), -1.0)
+        self.assertAlmostEqual(
+            nfz_val("route_forward_progress_frac"), 0.25, places=6
+        )
+        state["no_fly_zones"][0]["status"] = "WARNING"
+        state["no_fly_zones"][0]["start_tick"] = 30
+        warning_feat = extract_candidate_features(state, drone, nfz_candidate)
+        self.assertEqual(
+            float(
+                warning_feat[
+                    _feature_index(
+                        CANDIDATE_FEATURE_NAMES, "route_warning_nfz_blocked"
+                    )
+                ]
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            float(
+                warning_feat[
+                    _feature_index(
+                        CANDIDATE_FEATURE_NAMES, "route_active_nfz_blocked"
+                    )
+                ]
+            ),
+            0.0,
+        )
+        self.assertGreater(
+            float(
+                warning_feat[
+                    _feature_index(
+                        CANDIDATE_FEATURE_NAMES,
+                        "crossed_nfz_time_to_activation_frac",
+                    )
+                ]
+            ),
+            0.0,
+        )
+
+    def test_v2_payload_heavy_and_recon_post_scan_features(self) -> None:
+        state = _synthetic_state()
+        state["storms"] = []
+        state["no_fly_zones"] = []
+        state["hubs"] = [
+            {
+                "id": "H1",
+                "name": "H1",
+                "x": 150.0,
+                "y": 150.0,
+                "charge_pads": 2,
+                "occupied_pads": 0,
+                "waiting_orders": 2,
+                "power_status": "ONLINE",
+                "blackout_in": None,
+                "blackout_end": None,
+            }
+        ]
+        state["orders"][0]["status"] = "AVAILABLE"
+        state["orders"][0]["weight"] = 10.0
+        state["recon_zones"][0]["active_tick"] = 0
+        scout = state["drones"][0]
+        heavy = dict(scout)
+        heavy["id"] = "D02_H"
+        heavy["drone_class"] = "HEAVY"
+        heavy["max_payload"] = 16.0
+        heavy["max_battery"] = 155.0
+        heavy["battery"] = 150.0
+        heavy["x"] = 150.0
+        heavy["y"] = 150.0
+        heavy["payload_weight"] = 0.0
+        heavy["status"] = "DOCKED"
+        scout["x"] = 150.0
+        scout["y"] = 150.0
+        scout["battery"] = 80.0
+        scout["max_battery"] = 85.0
+        scout["max_payload"] = 4.0
+        scout["payload_weight"] = 0.0
+        scout["status"] = "DOCKED"
+        state["drones"] = [scout, heavy]
+        self.assertGreater(HEAVY_ORDER_WEIGHT_THRESHOLD, 4.0)
+
+        load_candidate = Candidate(
+            candidate_id="load:heavy",
+            drone_id="D01_R",
+            kind="load",
+            action={
+                "type": "LOAD",
+                "drone_id": "D01_R",
+                "hub_id": "H1",
+                "order_ids": ["O1"],
+            },
+            target_order_ids=["O1"],
+            target_hub_id="H1",
+            target_point=(150.0, 150.0),
+            valid=True,
+            metadata={
+                "at_hub": True,
+                "batch_size": 1,
+                "batch_weight": 10.0,
+                "predicted_drain": 0.0,
+                "predicted_battery": 80.0,
+            },
+        )
+        scout_feat = extract_candidate_features(state, scout, load_candidate)
+        heavy_cand = Candidate(**{**load_candidate.__dict__, "candidate_id": "load:heavy2", "drone_id": "D02_H"})
+        heavy_feat = extract_candidate_features(state, heavy, heavy_cand)
+        def val(arr: np.ndarray, name: str) -> float:
+            return float(arr[_feature_index(CANDIDATE_FEATURE_NAMES, name)])
+
+        self.assertEqual(val(scout_feat, "batch_is_heavy"), 1.0)
+        self.assertEqual(val(scout_feat, "batch_feasible_payload"), 0.0)
+        self.assertEqual(val(scout_feat, "heavy_delegation_needed"), 1.0)
+        self.assertEqual(val(scout_feat, "heavy_role_match"), 0.0)
+        self.assertEqual(val(heavy_feat, "batch_feasible_payload"), 1.0)
+        self.assertEqual(val(heavy_feat, "heavy_role_match"), 1.0)
+        self.assertEqual(val(heavy_feat, "heavy_delegation_needed"), 0.0)
+        self.assertGreater(val(heavy_feat, "batch_remaining_fill_ratio"), 0.0)
+        heavy_d = extract_drone_features(state, heavy)
+        self.assertEqual(
+            float(
+                heavy_d[
+                    _feature_index(DRONE_FEATURE_NAMES, "fits_heavy_order")
+                ]
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            float(
+                heavy_d[
+                    _feature_index(DRONE_FEATURE_NAMES, "heavy_order_capable")
+                ]
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            float(
+                heavy_d[
+                    _feature_index(DRONE_FEATURE_NAMES, "can_load_available_order")
+                ]
+            ),
+            1.0,
+        )
+
+        scan_candidate = Candidate(
+            candidate_id="D01_R:scan:RZ1",
+            drone_id="D01_R",
+            kind="scan",
+            action={
+                "type": "MOVE",
+                "drone_id": "D01_R",
+                "x": 300.0,
+                "y": 150.0,
+            },
+            target_point=(300.0, 150.0),
+            eta_ticks=4,
+            valid=True,
+            metadata={
+                "zone_id": "RZ1",
+                "dist": 150.0,
+                "sensor_radius": 100.0,
+                "hidden_order_count": 5,
+            },
+        )
+        scan_feat = extract_candidate_features(state, scout, scan_candidate)
+        self.assertEqual(val(scan_feat, "post_scan_pickup_feasible"), 1.0)
+        self.assertGreater(val(scan_feat, "post_scan_pickup_fit_frac"), 0.0)
+        low_battery_scout = dict(scout)
+        low_battery_scout["battery"] = 1.0
+        low_feat = extract_candidate_features(
+            state, low_battery_scout, scan_candidate
+        )
+        self.assertEqual(val(low_feat, "post_scan_pickup_feasible"), 0.0)
 
     def test_heuristic_score_feature_populated(self) -> None:
         state = _synthetic_state()
@@ -697,6 +1088,7 @@ class TestPolicyWeights(unittest.TestCase):
             self.assertEqual(metadata["format_version"], POLICY_FORMAT_VERSION)
             self.assertEqual(metadata["arch"], POLICY_ARCH)
             self.assertEqual(metadata["feature_version"], FEATURE_VERSION)
+            self.assertEqual(metadata["feature_schema"], FEATURE_SCHEMA)
             self.assertEqual(metadata["global_dim"], GLOBAL_DIM)
             self.assertEqual(metadata["drone_dim"], DRONE_DIM)
             self.assertEqual(metadata["candidate_dim"], CANDIDATE_DIM)
@@ -792,10 +1184,42 @@ class TestPolicyWeights(unittest.TestCase):
             wrong_hidden = dict(good_meta, global_hidden=16)
             with self.assertRaises(ValueError):
                 Policy.from_weight_dict(weights, wrong_hidden)
+            bad_schema = dict(good_meta, feature_schema="v1")
+            with self.assertRaises(ValueError) as ctx:
+                Policy.from_weight_dict(weights, bad_schema)
+            self.assertIn("feature_schema", str(ctx.exception))
             with self.assertRaises(ValueError):
                 save_weight_dict(
                     root / "invalid.npz", weights, dict(good_meta, arch="x")
                 )
+
+    def test_archived_v1_weights_rejected_safely(self) -> None:
+        archive = (
+            Path(__file__).resolve().parents[1]
+            / "rl"
+            / "weights"
+            / "archive"
+            / "v1_policy.npz"
+        )
+        self.assertTrue(archive.is_file())
+        v1_weights, v1_meta = load_weight_dict(archive)
+        self.assertEqual(v1_meta["feature_version"], 2)
+        self.assertEqual(v1_meta["format_version"], POLICY_FORMAT_VERSION)
+        self.assertTrue(v1_weights)
+        with self.assertRaises(ValueError) as ctx:
+            Policy.load(archive)
+        self.assertIn("feature_version", str(ctx.exception))
+        # Controller loads the incompatible archive safely -> heuristic fallback.
+        scenario = load_scenario(list_public_scenario_paths()[0])
+        env = TrainingEnv(scenario)
+        obs = env.reset()
+        ctrl = SkyFleetController(env.init_config, policy_path=archive)
+        self.assertIsNone(ctrl.policy)
+        self.assertIsNotNone(ctrl.policy_error)
+        self.assertIn("feature_version", ctrl.policy_error)
+        actions = ctrl.decide(obs)
+        self.assertIsInstance(actions, list)
+        self.assertTrue(actions)
 
     def test_runtime_dependencies_and_latency(self) -> None:
         for path in ("rl/policy.py", "rl/features.py", "rl/weights/__init__.py"):

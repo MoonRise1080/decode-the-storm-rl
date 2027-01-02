@@ -1,0 +1,51 @@
+{
+  "label": "v1_final_wp16_run4_wp17_recruiter",
+  "source": "docs/PROGRESS.md WP-16/WP-18 entries",
+  "weights_archive": "rl/weights/archive/v1_policy.npz",
+  "checkpoint_archive": "training/archive/v1_wp16_run4/checkpoints",
+  "log_archive": "training/archive/v1_wp16_run4/logs/metrics.jsonl",
+  "weights_metadata": {
+    "format_version": 1,
+    "arch": "global_encoder_candidate_trunk_v1",
+    "feature_version": 2,
+    "checkpoint_iteration": 9,
+    "checkpoint_source": "best",
+    "global_dim": 55,
+    "drone_dim": 39,
+    "candidate_dim": 61
+  },
+  "public": {
+    "scenarios": {
+      "pub_01_valley_ops": 493.68,
+      "pub_02_gale_corridor": 489.29,
+      "pub_03_cold_chain_surge": 520.13,
+      "pub_04_frontier_relay": 398.69
+    },
+    "final_score": 452.42,
+    "avg_score": 475.45,
+    "min_score": 398.69,
+    "crashes": 0,
+    "nfz_violations": 0,
+    "invalid_actions": 0
+  },
+  "validation": {
+    "seeds": "gen_900000..gen_900015",
+    "scores": [
+      315.13, 350.44, 339.54, 353.36,
+      292.82, 389.62, 367.86, 342.24,
+      367.87, 309.07, 412.18, 309.74,
+      273.96, 336.66, 299.19, 297.63
+    ],
+    "deliveries": [
+      45, 51, 45, 42, 42, 50, 40, 41,
+      41, 27, 48, 39, 28, 36, 37, 43
+    ],
+    "final_score": 316.57,
+    "avg_score": 334.83,
+    "min_score": 273.96,
+    "crashes": 0,
+    "nfz_violations": 0,
+    "invalid_actions": 0
+  },
+  "note": "Final v2 runtime feature schema is v3 (FEATURE_VERSION=3); v1 weights (feature_version=2) are archived for provenance and historical comparison. Compare final v2 rl.eval public/validation results against these recorded v1 baseline numbers."
+}

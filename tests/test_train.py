@@ -19,8 +19,10 @@ try:
         CANDIDATE_DIM,
         DRONE_DIM,
         GLOBAL_DIM,
+        FEATURE_SCHEMA,
         FEATURE_VERSION,
     )
+    from rl.scenario_gen import sample_training_draft
     from rl.policy import (
         POLICY_ARCH,
         POLICY_FORMAT_VERSION,
@@ -263,6 +265,7 @@ class TestTorchPolicyAndWeights(unittest.TestCase):
             self.assertEqual(
                 loaded_metadata["feature_version"], FEATURE_VERSION
             )
+            self.assertEqual(loaded_metadata["feature_schema"], FEATURE_SCHEMA)
             self.assertEqual(loaded_metadata["checkpoint_iteration"], 4)
             self.assertEqual(exported.config, policy.config)
 
@@ -387,6 +390,61 @@ class TestRolloutsAndPPO(unittest.TestCase):
         self.assertEqual(stochastic.ticks, 10)
         self.assertGreater(stochastic.decisions, 0)
         self.assertEqual(stochastic.score["stats"]["invalid_actions"], 0)
+
+    def test_v2_domain_randomization_sampler_and_train_smoke(self) -> None:
+        scenario = _tiny_scenario(max_ticks=10)
+        scenario["seed"] = 3  # heavy-heavy draft mode
+        scenario["fleet_budget"] = 400
+        scenario["max_fleet_size"] = 3
+        sampled: list[tuple[int, int]] = []
+
+        def recording_sampler(sc: dict, seed: int):
+            draft = sample_training_draft(sc, seed)
+            sampled.append((int(seed), len(draft or [])))
+            return draft
+
+        policy = TorchPolicy(_small_policy_config(), seed=5)
+        collector = RolloutCollector(
+            policy, fleet_draft_sampler=recording_sampler
+        )
+        rollout = collector.collect_episode(scenario, deterministic=True)
+        self.assertEqual(len(rollout.buffer), 10)
+        self.assertTrue(rollout.buffer.ticks[-1].done)
+        self.assertEqual(len(sampled), 1)
+        self.assertEqual(sampled[0][0], 3)
+        self.assertIn(sampled[0][1], (2, 3))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = TrainConfig(
+                seed=7,
+                iterations=1,
+                train_scenarios=1,
+                eval_scenarios=1,
+                eval_every=1,
+                v2_domain_randomization=True,
+                global_hidden=8,
+                trunk_hidden=8,
+                value_hidden=4,
+                ppo_epochs=1,
+                minibatch_ticks=4,
+                checkpoint_dir=str(root / "checkpoints"),
+                log_dir=str(root / "logs"),
+                export_weights_path=str(root / "weights" / "policy.npz"),
+            )
+            result = train(
+                cfg,
+                scenarios=[scenario],
+                eval_scenarios=[scenario],
+            )
+            self.assertEqual(len(result.history), 1)
+            self.assertTrue(result.history[0]["v2_domain_randomization"])
+            _, meta = load_weight_dict(root / "weights" / "policy.npz")
+            self.assertEqual(meta["feature_version"], 3)
+            self.assertEqual(meta["feature_schema"], "v2")
+            self.assertEqual(meta["global_dim"], GLOBAL_DIM)
+            self.assertEqual(meta["drone_dim"], DRONE_DIM)
+            self.assertEqual(meta["candidate_dim"], CANDIDATE_DIM)
 
     def test_curriculum_level_schedule(self) -> None:
         cfg = TrainConfig(
@@ -694,6 +752,10 @@ class TestRolloutsAndPPO(unittest.TestCase):
                         "8",
                         "--iterations",
                         "1",
+                        "--eval-scenarios",
+                        "1",
+                        "--eval-every",
+                        "1",
                         "--ppo-epochs",
                         "1",
                         "--minibatch-ticks",
@@ -716,7 +778,11 @@ class TestRolloutsAndPPO(unittest.TestCase):
             self.assertTrue((root / "checkpoints" / "policy.pt").is_file())
             self.assertTrue((root / "logs" / "metrics.jsonl").is_file())
             self.assertTrue((root / "weights" / "policy.npz").is_file())
-            self.assertIn("checkpoint:", stdout.getvalue())
+            output = stdout.getvalue()
+            self.assertIn("checkpoint:", output)
+            self.assertIn("training start:", output)
+            self.assertIn("iter=0/0 score=", output)
+            self.assertIn("eval_final=", output)
 
 
 if __name__ == "__main__":

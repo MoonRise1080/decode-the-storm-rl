@@ -328,7 +328,7 @@ class CandidateGenerator:
             if hid in hub_by_id:
                 available_by_hub.setdefault(hid, []).append(order)
 
-        if remaining_capacity > 1e-6:
+        if remaining_capacity > 1e-6 and not drone.get("cargo"):
             for hub_id in sorted(available_by_hub.keys()):
                 hub = hub_by_id[hub_id]
                 pool = list(available_by_hub[hub_id])

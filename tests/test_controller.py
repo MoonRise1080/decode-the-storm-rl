@@ -396,13 +396,19 @@ class TestController(unittest.TestCase):
         )
 
     def test_policy_selection_used_and_failure_falls_back(self) -> None:
-        scenario = load_scenario(list_public_scenario_paths()[0])
-        env = TrainingEnv(scenario)
-        obs = env.reset()
-        config = env.init_config
+        # No-order docked scenario: scheduler task is idle and mask permits it,
+        # so the policy's idle selection must be respected.
+        idle_scenario = _mask_scenario()
+        idle_env = TrainingEnv(idle_scenario)
+        idle_obs = idle_env.reset()
+        idle_config = idle_env.init_config
 
         class IdlePolicy:
+            def __init__(self) -> None:
+                self.calls = 0
+
             def select_from_decision(self, decision, *, deterministic=True):
+                self.calls += 1
                 idle_col = CANDIDATE_KINDS.index("idle")
                 for idx in range(len(decision.mask)):
                     if (
@@ -418,11 +424,15 @@ class TestController(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing.npz"
-            ctrl_idle = SkyFleetController(config, policy_path=missing)
-            ctrl_idle.policy = IdlePolicy()
-            actions_idle = ctrl_idle.decide(obs)
+            ctrl_idle = SkyFleetController(idle_config, policy_path=missing)
+            idle_policy = IdlePolicy()
+            ctrl_idle.policy = idle_policy
+            actions_idle = ctrl_idle.decide(idle_obs)
+            self.assertEqual(idle_policy.calls, 1)
             active_ids = [
-                d["id"] for d in obs["drones"] if not d.get("crashed", False)
+                d["id"]
+                for d in idle_obs["drones"]
+                if not d.get("crashed", False)
             ]
             self.assertEqual(
                 {a["drone_id"] for a in actions_idle}, set(active_ids)
@@ -430,6 +440,10 @@ class TestController(unittest.TestCase):
             for action in actions_idle:
                 self.assertEqual(action["type"], "IDLE")
 
+            scenario = load_scenario(list_public_scenario_paths()[0])
+            env = TrainingEnv(scenario)
+            obs = env.reset()
+            config = env.init_config
             heuristic = SkyFleetController(config, policy_path=missing)
             expected = heuristic.decide(obs)
             ctrl_broken = SkyFleetController(config, policy_path=missing)

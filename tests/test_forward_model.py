@@ -6,11 +6,13 @@ import unittest
 from pathlib import Path
 
 from skyfleet.engine import SimulationEngine
+from rl.env import TrainingEnv
 from rl.forward_model import (
     WorldPredictor,
     apply_battery_drain,
     charge_gain,
     deliver_drain,
+    evaluate_safe_pads,
     freshness_at,
     hover_drain,
     move_drain,
@@ -25,6 +27,32 @@ ROOT = Path(__file__).resolve().parents[1]
 def load_scenario(name: str) -> dict:
     with (ROOT / "scenarios" / f"{name}.json").open("r", encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def route_scenario(**overrides) -> dict:
+    scenario = {
+        "id": "route_sim",
+        "name": "Route Sim",
+        "biome": "valley",
+        "seed": 11,
+        "max_ticks": 120,
+        "fleet_budget": 1000,
+        "max_fleet_size": 4,
+        "default_fleet": [{"drone_class": "RUNNER", "home_hub": "H1"}],
+        "hubs": [
+            {"id": "H1", "name": "H1", "x": 100.0, "y": 500.0, "charge_pads": 2},
+            {"id": "H2", "name": "H2", "x": 900.0, "y": 500.0, "charge_pads": 2},
+        ],
+        "storms": [],
+        "wind_schedule": [{"tick": 0, "vx": 0.0, "vy": 0.0}],
+        "no_fly_zones": [],
+        "hub_blackouts": [],
+        "recon_zones": [],
+        "orders": [],
+        "hidden_orders": [],
+    }
+    scenario.update(overrides)
+    return scenario
 
 
 class TestForwardModelHelpers(unittest.TestCase):
@@ -286,6 +314,189 @@ class TestWorldPredictor(unittest.TestCase):
         )
         self.assertAlmostEqual(idle_pred["battery"], obs2["battery"], delta=0.05)
         self.assertEqual(idle_pred["crashed"], obs2["crashed"])
+
+    def test_simulate_route_matches_engine_short_rollout(self) -> None:
+        scenario = route_scenario(
+            wind_schedule=[
+                {"tick": 0, "vx": 8.0, "vy": -3.0},
+                {"tick": 10, "vx": -5.0, "vy": 2.0},
+            ],
+            storms=[
+                {
+                    "id": "S1",
+                    "x": 430.0,
+                    "y": 470.0,
+                    "vx": 1.2,
+                    "vy": -0.4,
+                    "radius": 40.0,
+                    "surges": [
+                        {
+                            "warn_tick": 0,
+                            "start_tick": 3,
+                            "end_tick": 60,
+                            "surge_radius": 75.0,
+                        }
+                    ],
+                }
+            ],
+        )
+        env = TrainingEnv(scenario)
+        state = env.reset()
+        pred = WorldPredictor(env.init_config, state)
+        drone = state["drones"][0]
+        rollout = pred.simulate_route(
+            drone,
+            [(300.0, 470.0), (380.0, 500.0)],
+            max_ticks=10,
+            stop_radius=2.0,
+            require_reserve=False,
+        )
+        self.assertGreater(rollout["ticks"], 0)
+        self.assertEqual(len(rollout["actions"]), len(rollout["path"]))
+        engine = SimulationEngine(scenario, record_replay=False)
+        did = drone["id"]
+        for idx, action in enumerate(rollout["actions"]):
+            engine.step(
+                [
+                    {
+                        "type": "MOVE",
+                        "drone_id": did,
+                        "x": action["x"],
+                        "y": action["y"],
+                    }
+                ]
+            )
+            obs = engine.get_observation()
+            actual = next(d for d in obs["drones"] if d["id"] == did)
+            step = rollout["path"][idx]
+            self.assertEqual(step["tick"], idx + 1)
+            self.assertAlmostEqual(step["x"], actual["x"], delta=1e-2)
+            self.assertAlmostEqual(step["y"], actual["y"], delta=1e-2)
+            self.assertAlmostEqual(
+                step["battery"], actual["battery"], delta=0.05
+            )
+            self.assertEqual(step["crashed"], actual["crashed"])
+
+    def test_route_reserve_safe_pad_and_per_tick_failure(self) -> None:
+        scenario = route_scenario()
+        env = TrainingEnv(scenario)
+        state = env.reset()
+        pred = WorldPredictor(env.init_config, state)
+        base = state["drones"][0]
+
+        # Mid-map with two reachable pads: alternate-pad reachability tracked.
+        healthy = dict(base)
+        healthy.update(x=500.0, y=500.0, battery=90.0, status="MOVING")
+        pads = evaluate_safe_pads(healthy, tick=0, predictor=pred)
+        self.assertTrue(pads["reserve_feasible"])
+        self.assertTrue(pads["alternate_pad_reachable"])
+        self.assertEqual(len(pads["reachable_ids"]), 2)
+        route = pred.simulate_route(
+            healthy,
+            [(650.0, 500.0)],
+            max_ticks=30,
+            stop_radius=8.0,
+            reserve_margin=1.0,
+        )
+        self.assertTrue(route["feasible"])
+        self.assertTrue(route["reached"])
+        self.assertFalse(route["crashed"])
+        self.assertTrue(route["safe_pad_reachable"])
+        self.assertTrue(route["alternate_pad_reachable"])
+        self.assertFalse(route["reserve_failed"])
+
+        # Per-tick reserve fails before a crash when moving away from pads.
+        low = dict(base)
+        low.update(x=350.0, y=500.0, battery=32.0, status="MOVING")
+        failed = pred.simulate_route(
+            low,
+            [(900.0, 500.0)],
+            max_ticks=80,
+            stop_radius=8.0,
+            reserve_margin=1.0,
+        )
+        self.assertTrue(failed["reserve_failed"])
+        self.assertFalse(failed["feasible"])
+        self.assertFalse(failed["crashed"])
+        self.assertIsNotNone(failed["reserve_failed_tick"])
+        self.assertGreater(failed["reserve_failed_tick"], 0)
+        self.assertFalse(failed["reached"])
+
+        # Initial reserve failure is detected without moving/crashing.
+        starved = dict(base)
+        starved.update(x=500.0, y=500.0, battery=20.0, status="MOVING")
+        initial_fail = pred.simulate_route(
+            starved,
+            [(650.0, 500.0)],
+            max_ticks=30,
+            stop_radius=8.0,
+            reserve_margin=1.0,
+        )
+        self.assertTrue(initial_fail["reserve_failed"])
+        self.assertEqual(initial_fail["reserve_failed_tick"], 0)
+        self.assertEqual(initial_fail["ticks"], 0)
+        self.assertFalse(initial_fail["feasible"])
+        self.assertFalse(initial_fail["crashed"])
+
+    def test_expanding_storm_surge_increases_exposure(self) -> None:
+        calm = route_scenario(
+            storms=[
+                {
+                    "id": "S1",
+                    "x": 500.0,
+                    "y": 500.0,
+                    "vx": 0.0,
+                    "vy": 0.0,
+                    "radius": 50.0,
+                    "surges": [],
+                }
+            ]
+        )
+        surged = route_scenario(
+            storms=[
+                {
+                    "id": "S1",
+                    "x": 500.0,
+                    "y": 500.0,
+                    "vx": 0.0,
+                    "vy": 0.0,
+                    "radius": 50.0,
+                    "surges": [
+                        {
+                            "warn_tick": 0,
+                            "start_tick": 5,
+                            "end_tick": 60,
+                            "surge_radius": 150.0,
+                        }
+                    ],
+                }
+            ]
+        )
+        results = []
+        for scenario in (calm, surged):
+            env = TrainingEnv(scenario)
+            state = env.reset()
+            pred = WorldPredictor(env.init_config, state)
+            drone = dict(state["drones"][0])
+            drone.update(x=300.0, y=500.0, battery=115.0, status="MOVING")
+            if scenario is surged:
+                self.assertEqual(pred.storms_at(0)[0]["radius"], 50.0)
+                self.assertAlmostEqual(
+                    pred.storms_at(20)[0]["radius"], 150.0, delta=0.1
+                )
+            rollout = pred.simulate_route(
+                drone,
+                [(900.0, 500.0)],
+                max_ticks=18,
+                stop_radius=2.0,
+                require_reserve=False,
+            )
+            results.append(rollout)
+        calm_r, surge_r = results
+        self.assertGreater(surge_r["storm_ticks"], calm_r["storm_ticks"])
+        self.assertGreater(surge_r["battery_used"], calm_r["battery_used"])
+        self.assertFalse(calm_r["crashed"])
+        self.assertFalse(surge_r["crashed"])
 
     def test_simulate_direct_move_matches_engine_trajectory(self) -> None:
         scenario = load_scenario("pub_01_valley_ops")

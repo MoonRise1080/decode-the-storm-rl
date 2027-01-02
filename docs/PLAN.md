@@ -38,7 +38,8 @@ Hybrid model-based planning + RL:
 Config/State
    ├─> WorldPredictor (exact analytic forward model)
    ├─> FleetRecruiter (tick-0 fleet + home hubs)
-   ├─> TaskScheduler (long-horizon task assignment)
+   ├─> MissionEvaluator (two-tier safe mission-chain evaluation)
+   ├─> TaskScheduler (long-horizon mission-chain assignment)
    ├─> MotionPlanner (time-dependent routes/hazard avoidance)
    └─> Masked PPO Policy/Value Net over planner candidates
               └─> validated action list per tick
@@ -61,6 +62,7 @@ Analytic deterministic forward model reconstructed from `config` + `state` (no l
 - Enumerates/prunes valid class compositions and home-hub allocations within budget, evaluated with a fast surrogate/rollout inside the 5,000 ms init+draft CPU budget.
 - Learns/optimizes a prior over map features (hub layout, pads, hazards, recon zones, budget) for generalization.
 - Reward/objective: true scenario score (official score has **no bonus for unspent budget**, so leftover credits matter only as a constraint; do not sacrifice score for unspent budget unless explicitly desired).
+- **WP-22 adaptive recruiter v2 implementation (`rl/recruiter.py`):** config-only surrogate features (biome/default-fleet/recon heavy-order prior, hub/pad/spread layout, batching pressure, budget-per-slot scarcity/slot pressure, per-class speed/payload/endurance/cost physical index) drive effective SCOUT/RUNNER/HEAVY utilities and composition selection; soft guarantee keeps at least one `HEAVY` whenever a valid heavy-inclusive composition fits budget/max fleet size, before ranked pad-weighted hub allocation and strict draft validation/fallback. `NO_HEAVY_RECRUITER_CONFIG` preserves the historical no-HEAVY control for training-mix comparisons.
 
 ### 3.3 Shared Scheduler (long-horizon)
 
@@ -68,12 +70,21 @@ Analytic deterministic forward model reconstructed from `config` + `state` (no l
 - Produces a small set of feasible candidate macro-actions per drone each tick.
 - Enforces global coordination: no duplicate order claims/reservations, pad reservations, same-tick relay ordering, draft-order dependencies.
 - Default algorithm: rolling-horizon beam search / auction + local improvement using time-dependent predicted costs.
+- **WP-21 mission-chain scheduler implementation (`rl/missions.py`, `rl/scheduler.py`):**
+  - Evaluates `current -> pickup hub -> deliver order(s) -> safe pad` chains using a two-tier strategy: fast conservative wind/storm-drift/surge/NFZ-aware direct-leg estimates rank all proposals, then top-K (`mission_top_k=2`) productive proposals per drone are validated with full multi-tick `MotionPlanner.evaluate_route` simulation and cached.
+  - Aligned reserve guard: `energy * 1.25 + min(20, max(6, 0.20 * max_battery))` to a safe non-NFZ pad; powered/storm-free pads are preferred, while storm-covered/outage pads remain valid dock fallbacks.
+  - Storms are soft physical hazards: storm crossing is allowed when the full chain remains reserve-feasible; en-route storm contact continues the mission; only projected reserve/crash limit triggers safe-pad diversion.
+  - Recon continuation tracks recent scans and attributes newly revealed orders to the scanning drone; feasible pickup/delivery chains take precedence over charging, while heavy orders beyond payload capacity delegate to capable runners/heavies.
+  - Payload/heavy role assignment: HEAVY prioritizes heavy-cargo orders and batches; scouts/runners handle light/fast orders; low-value long heavy trips are penalized; mission-aware one-hop relay handoff is supported.
+  - Charging policy: charge proposals only when no productive chain is feasible or reserve demands it; charging under storms is allowed; powered alternate pads are preferred over outage waits; mission continuation hysteresis is idempotent across repeated same-tick scheduling.
+  - Controller policy masks follow scheduled productive/safety tasks when safe matching candidates exist and filter unscheduled productive candidates on idle/reposition/charge tasks.
 
 ### 3.4 Motion Planner
 
 - Expands chosen tasks into exact low-level actions (waypoints/coordinates, load/deliver/charge).
 - Time-dependent routing with wind compensation, moving storm/NFZ avoidance, battery margin and strict crash checks, blackout-aware charging.
 - Every action is validated before returning (coords finite/in bounds, range `<=25`/`<=20`, payload, availability) so invalid actions and preventable crashes/NFZ hits are filtered by masks.
+- `evaluate_route` accepts optional `reserve_margin` / `reserve_energy_factor` overrides for mission-chain validation and reuses the selected plan simulation result; default behavior remains the WP-20 per-tick reserve guard.
 
 ### 3.5 Central Controller and Policy/Value Network
 
@@ -83,6 +94,7 @@ Analytic deterministic forward model reconstructed from `config` + `state` (no l
   - shared encoder/trunk over global state + current drone features + candidate features,
   - sequential autoregressive decisions in draft order (mounting masks as orders/hubs/pads are claimed),
   - PPO actor head outputs masked logits over candidates; critic head outputs state value.
+- **Task continuation masks:** when the scheduler has a productive/safety mission with safe matching candidates (deliver/load/pickup/scan/unload/evade/reserve-charge), policy selection follows that task; on idle/reposition/charge tasks, unscheduled productive candidates are filtered so the policy cannot start a chain the scheduler rejected as unsafe/infeasible.
 - **Masked PPO is the primary RL algorithm** (variable candidate sets, long horizon, stable on-policy learning). Masked Double/Dueling DQN is optional for per-drone candidate scoring or as a learned value scorer for search.
 
 ### 3.6 V2 Findings and Confirmed Requirements
@@ -106,11 +118,12 @@ User-confirmed v2 direction (2026-12-30). **Primary objective: zero crashes.** S
   - Soft guarantee: include at least one `HEAVY` whenever a valid heavy-inclusive draft fits budget/max fleet size (public maps included), while remaining adaptive to config features and valid fallback.
   - Policy training/evaluation must include mixed and heavy-heavy draft compositions so the policy learns to use HEAVY drones efficiently; no scout/runner bias.
 - **V2 development order (confirmed):**
-  1. Retrain v2 feature/policy weights first (**WP-19**).
+  1. Retrain v2 feature/policy weights first (**WP-19**). Initial v2 PPO training budget (confirmed): **125 iterations × 4 PPO epochs** (`--iterations 125 --ppo-epochs 4`), trained from fresh initialization because the v2 feature schema is incompatible with v1 checkpoints.
   2. Implement storm-aware route simulation and motion planner v2 with NFZ forward routing (**WP-20**).
   3. Implement mission scheduler v2: storm crossing, recon continuation, no-panic abort, payload/heavy assignment (**WP-21**).
   4. Implement adaptive recruiter v2 with heavy soft guarantee (**WP-22**).
   5. Final v2 alignment retrain, integration, hardening, and acceptance (**WP-23**); preserve v1 weights/artifacts and keep runtime stdlib + NumPy + `skyfleet` only.
+- **Implementation status (2027-01-02):** WP-19, WP-20, WP-21, WP-22, and WP-23 are DONE (see `docs/PROGRESS.md`). Final v2 model = 125-iteration × 4-PPO-epoch alignment retrain (`checkpoint_iteration=124`, `checkpoint_source="best"`, `FEATURE_VERSION=3` / `feature_schema="v2"`) with 50% final v2 recruiter / 25% mixed-heavy / 25% heavy-heavy training drafts. Final runtime results (zero crashes/NFZ/invalid): public Final 345.52 (Avg 372.13, Min 283.42), validation-16 Final 300.19 (Avg 315.19, Min 265.18), v2-stress Final 271.11 (Avg 290.92, Min 224.88); deterministic + dependency audit + CPU limits pass. v1 baseline and pre-WP-23 v2 artifacts remain archived (`training/archive/v1_wp16_run4/`, `rl/weights/archive/`). Known limitation: v2 final scores below v1 final (public 452.42 / validation 316.57) due to guaranteed HEAVY + conservative v2 reserve/NFZ safety behavior.
 
 ## 4. Reward System
 
@@ -160,16 +173,21 @@ Do not reward `UNLOAD`/relays, `RECON_SCAN`, `CHARGE`, movement, battery remaini
 
 ```text
 rl/
-  forward_model.py      # wind, storms, surges, NFZ, blackouts, battery/ETA prediction
-  scheduler.py          # long-horizon task assignment / relays / recon / charging
+  forward_model.py      # wind, storms, surges, NFZ, blackouts, battery/ETA prediction, WP-20 route tools
+  missions.py           # WP-21 two-tier mission-chain evaluator (current->pickup->deliver->safe pad)
+  scheduler.py          # WP-21 mission-chain scheduler / relays / recon / charging / heavy roles
   motion_planner.py     # time-dependent routing, hazard avoidance, battery safety
+  candidates.py         # candidate macro-actions + reservation/mask semantics
+  features.py           # v2 deterministic state/candidate/task feature extraction
   policy.py             # NumPy inference for policy/value network
-  weights.py / .npz     # exported learned weights
+  weights/ (.npz)       # exported learned weights (no pickle)
   recruiter.py          # tick-0 fleet drafting
   env.py                # training env wrapper + reward decomposition
-  scenario_gen.py       # randomized map generator
-  train.py              # PPO training
-  eval.py               # evaluation (avg/min/composite, CPU profiling)
+  rewards.py            # exact official-score decomposition + annealed shaping
+  scenario_gen.py       # randomized map generator + v2 targeted/stress suites
+  train.py              # PyTorch masked PPO training (training-only)
+  eval.py               # evaluation (avg/min/composite, CPU profiling, runtime audit)
+  types.py, utils.py    # shared dataclasses / geometry / action helpers
 bot.py                  # SkyFleetController entry point importing rl modules
 ```
 
@@ -190,7 +208,7 @@ Training/scenario generation may read public scenario JSONs for schema/validatio
 6. **Tuning and final integration**
    - Improve weak maps, profile CPU (<=125 ms/tick avg, <=2s/tick wall), verify determinism, integrate runtime weights/modules.
 7. **V2 storm/NFZ/recon/heavy-aware model (WP-19…WP-23)**
-   - Retrain v2 feature/policy weights first, then storm-aware route simulator + NFZ forward planner, mission scheduler with recon continuation, adaptive heavy recruiter, and final v2 alignment retrain/acceptance. See section 3.6 and `docs/WORK-PROCESS.md`.
+   - Retrain v2 feature/policy weights first, then storm-aware route simulator + NFZ forward planner, mission scheduler with recon continuation, adaptive heavy recruiter, and final v2 alignment retrain/acceptance. See section 3.6 and `docs/WORK-PROCESS.md`. Current status: WP-19, WP-20, WP-21, WP-22, WP-23 DONE (v2 complete).
 
 ## 8. Testing Commands
 
@@ -211,6 +229,9 @@ python3 run.py --check --all
 
 # Project-specific evaluation/training
 venv/bin/python -m rl.eval --public
+venv/bin/python -m rl.eval --public --strict-runtime --determinism
+venv/bin/python -m rl.eval --validation --strict-runtime --determinism
+venv/bin/python -m rl.eval --v2-stress --strict-runtime --determinism
 venv/bin/python -m rl.train --smoke  # masked PPO training pipeline smoke run
 venv/bin/python -m rl.train --help
 ```

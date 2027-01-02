@@ -54,8 +54,8 @@ from .utils import (
 )
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parent / "weights" / "policy.npz"
-POLICY_BATTERY_MARGIN = 12.0
-POLICY_ENERGY_SAFETY_FACTOR = 1.15
+POLICY_BATTERY_MARGIN = 20.0
+POLICY_ENERGY_SAFETY_FACTOR = 1.25
 POLICY_CANDIDATE_TOPK = 2
 
 
@@ -254,25 +254,88 @@ class SkyFleetController:
         y = float(drone.get("y", 0.0))
         battery = float(drone.get("battery", 0.0))
         payload = float(drone.get("payload_weight", 0.0))
-        docked = find_dock_hub(x, y, hubs)
-        nearest_hub = min(
-            hubs,
-            key=lambda h: (
-                distance(x, y, float(h["x"]), float(h["y"])),
-                str(h.get("id", "")),
-            ),
+        max_payload = max(0.0, float(drone.get("max_payload", 0.0)))
+        max_battery = float(drone.get("max_battery", 0.0))
+        reserve_margin = (
+            min(POLICY_BATTERY_MARGIN, max(6.0, 0.20 * max_battery))
+            if max_battery > 0.0
+            else POLICY_BATTERY_MARGIN
         )
+        orders_by_id = {
+            str(o.get("id", "")): o for o in state.get("orders", [])
+        }
+        docked = find_dock_hub(x, y, hubs)
+        visible_nfzs = (
+            self.predictor.visible_nfzs_at(tick)
+            if self.predictor is not None
+            else []
+        )
+
+        def _hub_safe(hub: dict[str, Any]) -> bool:
+            hx = float(hub.get("x", 0.0))
+            hy = float(hub.get("y", 0.0))
+            return not any(
+                distance(
+                    hx,
+                    hy,
+                    float(z.get("x", 0.0)),
+                    float(z.get("y", 0.0)),
+                )
+                <= max(0.0, float(z.get("radius", 0.0)))
+                for z in visible_nfzs
+            )
+
+        safe_hubs = [hub for hub in hubs if _hub_safe(hub)]
+        reserve_hubs = safe_hubs if safe_hubs else hubs
+        reserve_hub_ids = {str(h.get("id", "")) for h in reserve_hubs}
         return_drone = dict(drone)
         return_drone["x"] = x
         return_drone["y"] = y
-        return_drone["payload_weight"] = 0.0
-        current_return_energy = self._move_energy_estimate(
-            return_drone,
-            float(nearest_hub["x"]),
-            float(nearest_hub["y"]),
-            tick,
-            0.0,
-        )
+
+        def _payload_after(candidate: Candidate) -> float:
+            kind = str(candidate.kind or "")
+            meta = (
+                candidate.metadata
+                if isinstance(candidate.metadata, dict)
+                else {}
+            )
+            order_weights = [
+                float(orders_by_id[oid].get("weight", 0.0))
+                for oid in candidate.target_order_ids
+                if oid in orders_by_id
+            ]
+            if kind in ("load", "pickup"):
+                batch = float(meta.get("batch_weight", 0.0) or 0.0)
+                added = batch if batch > 0.0 else sum(order_weights)
+                return min(max_payload, payload + max(0.0, added))
+            if kind == "deliver":
+                return max(0.0, payload - sum(order_weights))
+            if kind == "unload":
+                return max(0.0, payload - sum(order_weights))
+            return payload
+
+        def _reserve_return_energy(
+            at_x: float,
+            at_y: float,
+            payload_weight: float,
+        ) -> float:
+            target_return_drone = dict(return_drone)
+            target_return_drone["x"] = at_x
+            target_return_drone["y"] = at_y
+            costs = sorted(
+                self._move_energy_estimate(
+                    target_return_drone,
+                    float(h["x"]),
+                    float(h["y"]),
+                    tick,
+                    payload_weight,
+                )
+                for h in reserve_hubs
+            )
+            if not costs:
+                return float("inf")
+            return float(costs[0])
+
         safe = [False] * len(candidates)
         for idx, candidate in enumerate(candidates):
             if not base[idx]:
@@ -284,6 +347,18 @@ class SkyFleetController:
                 else {}
             )
             atype = str(action.get("type", "")).upper()
+            payload_after = _payload_after(candidate)
+            if str(candidate.kind or "") == "evade":
+                # NFZ escape is an emergency safety move: CandidateGenerator
+                # already verifies the next step does not crash and increases
+                # distance from the containing zone. Do not let the reserve
+                # return guard reject the only way out of a visible NFZ.
+                safe[idx] = (
+                    bool(candidate.valid)
+                    and not bool(meta.get("crashed", False))
+                    and float(meta.get("predicted_battery", battery)) > 0.0
+                )
+                continue
             if atype != "MOVE":
                 if docked is not None:
                     safe[idx] = True
@@ -291,9 +366,13 @@ class SkyFleetController:
                 post_battery = float(
                     meta.get("predicted_battery", battery)
                 )
+                conservative_return = _reserve_return_energy(
+                    x, y, payload_after
+                )
                 safe[idx] = (
                     post_battery + 1e-9
-                    >= current_return_energy + POLICY_BATTERY_MARGIN
+                    >= conservative_return * POLICY_ENERGY_SAFETY_FACTOR
+                    + reserve_margin
                 )
                 continue
             point = candidate.target_point
@@ -307,29 +386,18 @@ class SkyFleetController:
             )
             target_docked = find_dock_hub(tx, ty, hubs)
             if target_docked is not None:
+                if str(target_docked.get("id", "")) not in reserve_hub_ids:
+                    safe[idx] = False
+                    continue
                 needed = out_energy
             else:
-                target_hub = min(
-                    hubs,
-                    key=lambda h: (
-                        distance(tx, ty, float(h["x"]), float(h["y"])),
-                        str(h.get("id", "")),
-                    ),
-                )
-                target_return_drone = dict(return_drone)
-                target_return_drone["x"] = tx
-                target_return_drone["y"] = ty
-                return_energy = self._move_energy_estimate(
-                    target_return_drone,
-                    float(target_hub["x"]),
-                    float(target_hub["y"]),
-                    tick,
-                    0.0,
+                return_energy = _reserve_return_energy(
+                    tx, ty, payload_after
                 )
                 needed = out_energy + return_energy
             needed *= POLICY_ENERGY_SAFETY_FACTOR
             safe[idx] = (
-                battery + 1e-9 >= needed + POLICY_BATTERY_MARGIN
+                battery + 1e-9 >= needed + reserve_margin
             )
         if not any(safe):
             # Fallback when reserve checks reject everything: keep the single
@@ -351,6 +419,51 @@ class SkyFleetController:
         if int(POLICY_CANDIDATE_TOPK) <= 0:
             return safe
         safe_indices = [idx for idx, keep in enumerate(safe) if keep]
+        task_kind = str(task.kind) if task is not None else ""
+        task_meta = (
+            task.metadata
+            if task is not None and isinstance(task.metadata, dict)
+            else {}
+        )
+        drone_has_cargo = bool(drone.get("cargo"))
+        productive_kinds = ("deliver", "load", "pickup", "scan")
+        reserve_charge_task = bool(
+            task is not None
+            and task_kind == "charge"
+            and (
+                drone_has_cargo
+                or bool(task_meta.get("critical", False))
+                or bool(task_meta.get("battery_blocked", False))
+                or bool(task_meta.get("cargo_reserve_failed", False))
+                or bool(task_meta.get("reserve_failed", False))
+            )
+        )
+        matching_safe = [
+            idx
+            for idx in safe_indices
+            if task is not None and candidate_matches_task(candidates[idx], task)
+        ]
+        if task is not None:
+            # Mission-chain task continuation: when the scheduler assigned a
+            # productive/safety task with safe matching candidates, follow it
+            # instead of letting the policy drift into another candidate kind.
+            if (
+                task_kind in ("deliver", "load", "pickup", "scan", "unload", "evade")
+                or reserve_charge_task
+            ) and matching_safe:
+                keep = set(matching_safe)
+                return [idx in keep for idx in range(len(candidates))]
+            # For staging/charge/idle tasks, never select an unscheduled
+            # productive mission candidate (prevents loading cargo for a
+            # chain the scheduler already rejected as reserve-infeasible).
+            if task_kind in ("idle", "reposition", "charge"):
+                allowed = [
+                    idx
+                    for idx in safe_indices
+                    if str(candidates[idx].kind) not in productive_kinds
+                ]
+                if allowed:
+                    safe_indices = allowed
         selected: set[int] = set()
         if task is not None:
             for idx in safe_indices:
@@ -474,6 +587,9 @@ class SkyFleetController:
                     continue
             chosen: Candidate | None = None
             if self.policy is not None:
+                self.planner.annotate_candidate_metadata(
+                    candidates, drone, state, self.predictor, task
+                )
                 chosen = self._select_policy_candidate(
                     state, drone, candidates, mask, task, global_features
                 )
