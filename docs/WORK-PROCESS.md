@@ -295,7 +295,7 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 
 ### WP-21 — Mission scheduler v2 and recon continuation
 - **Depends on:** WP-20
-- **Status:** DONE (see `docs/PROGRESS.md`; WP-22 next)
+- **Status:** DONE (see `docs/PROGRESS.md`)
 - **Purpose:** Plan missions as safe energy chains: storm crossing, recon pickup continuation, payload/heavy assignment, no panic abort.
 - **Tasks:**
   - Evaluate mission chains `current -> pickup -> deliver -> safe pad` with conservative storm/surge/wind forecast reserves; no-crash constraint dominates; require feasible reserve to a safe online pad (or dock fallback).
@@ -311,7 +311,7 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 
 ### WP-22 — Adaptive recruiter v2 with heavy soft guarantee
 - **Depends on:** WP-21
-- **Status:** DONE (see `docs/PROGRESS.md`; WP-23 next)
+- **Status:** DONE (see `docs/PROGRESS.md`)
 - **Purpose:** Replace the no-HEAVY recruiter prior with an adaptive config-only composition surrogate including heavy drones.
 - **Tasks:**
   - Remove default `heavy_utility=0` ban; build config-only surrogate estimating payload demand/order-weight prior, batching value, speed/battery/cost, hub/pad layout, and fleet-size/budget constraints.
@@ -324,6 +324,7 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 
 ### WP-23 — V2 alignment retrain, hardening, and final acceptance
 - **Depends on:** WP-22
+- **Status:** DONE (see `docs/PROGRESS.md` — v2 complete)
 - **Purpose:** Align v2 policy weights with final planner/scheduler/recruiter/mask and verify full v2 behavior and safety.
 - **Tasks:**
   - Retrain/fine-tune v2 weights against final route simulator, scheduler mission chains, candidate masks, and recruiter distribution (including mixed/heavy fleets); export final runtime weights and archive prior artifacts.
@@ -333,6 +334,7 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 - **Deliverables:** final v2 tests/weights/config/evaluation report; updated docs.
 - **Acceptance:** all prior WP acceptance criteria pass; targeted v2 behaviors pass; zero crashes/NFZ violations/invalid actions on public+validation; CPU limits met; `python3 -m py_compile bot.py` passes; deterministic repeated runs verified.
 - **Handoff:** v2 complete; full history and final commands in `docs/PROGRESS.md`.
+- **Implementation note (DONE 2027-01-02):** final alignment retrain, v2 regression suite, NFZ-evasion/emergency warning-pad hardening, full public/validation/v2-stress evaluation, CPU/determinism/audit verification, v1 comparison and final docs completed; see `docs/PROGRESS.md` WP-23 entry for exact metrics and artifacts.
 
 ---
 

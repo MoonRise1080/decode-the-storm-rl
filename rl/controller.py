@@ -348,6 +348,17 @@ class SkyFleetController:
             )
             atype = str(action.get("type", "")).upper()
             payload_after = _payload_after(candidate)
+            if str(candidate.kind or "") == "evade":
+                # NFZ escape is an emergency safety move: CandidateGenerator
+                # already verifies the next step does not crash and increases
+                # distance from the containing zone. Do not let the reserve
+                # return guard reject the only way out of a visible NFZ.
+                safe[idx] = (
+                    bool(candidate.valid)
+                    and not bool(meta.get("crashed", False))
+                    and float(meta.get("predicted_battery", battery)) > 0.0
+                )
+                continue
             if atype != "MOVE":
                 if docked is not None:
                     safe[idx] = True

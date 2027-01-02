@@ -752,6 +752,10 @@ class TestRolloutsAndPPO(unittest.TestCase):
                         "8",
                         "--iterations",
                         "1",
+                        "--eval-scenarios",
+                        "1",
+                        "--eval-every",
+                        "1",
                         "--ppo-epochs",
                         "1",
                         "--minibatch-ticks",
@@ -774,7 +778,11 @@ class TestRolloutsAndPPO(unittest.TestCase):
             self.assertTrue((root / "checkpoints" / "policy.pt").is_file())
             self.assertTrue((root / "logs" / "metrics.jsonl").is_file())
             self.assertTrue((root / "weights" / "policy.npz").is_file())
-            self.assertIn("checkpoint:", stdout.getvalue())
+            output = stdout.getvalue()
+            self.assertIn("checkpoint:", output)
+            self.assertIn("training start:", output)
+            self.assertIn("iter=0/0 score=", output)
+            self.assertIn("eval_final=", output)
 
 
 if __name__ == "__main__":

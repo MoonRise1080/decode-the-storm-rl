@@ -9,7 +9,7 @@ V2 additions (preserve existing `generate_scenario` outputs for existing seeds):
   randomization with storm-over-hub/pad + early surge, mid-route NFZ warning,
   recon zone/hidden orders, and guaranteed heavy orders.
 - `generate_v2_stress_scenarios`: fixed 8-scenario v2 stress evaluation suite.
-- `sample_training_draft`: training-only deterministic 50/25/25 no-heavy /
+- `sample_training_draft`: training-only deterministic 50/25/25 v2-recruiter /
   mixed-heavy / heavy-heavy fleet draft sampler within budget/max size.
 
 Deterministic: the same seed always produces the exact same scenario.
@@ -50,7 +50,7 @@ V2_STRESS_SEED_COUNT = 8
 V2_STRESS_SEEDS: tuple[int, ...] = tuple(
     V2_STRESS_SEED_BASE + i for i in range(V2_STRESS_SEED_COUNT)
 )
-TRAINING_DRAFT_MODES = ("v1_no_heavy", "mixed_heavy", "heavy_heavy")
+TRAINING_DRAFT_MODES = ("v2_recruiter", "mixed_heavy", "heavy_heavy")
 
 MAX_MAP_SIZE = 1000.0
 
@@ -1006,17 +1006,68 @@ def generate_v2_stress_scenarios() -> list[dict[str, Any]]:
 
 
 def draft_mix_mode(seed: int) -> str:
-    """Deterministic 50/25/25 no-heavy / mixed-heavy / heavy-heavy assignment."""
+    """Deterministic 50/25/25 v2-recruiter / mixed-heavy / heavy-heavy mix."""
     mod = int(seed) % 4
     if mod in (0, 1):
-        return "v1_no_heavy"
+        return "v2_recruiter"
     if mod == 2:
         return "mixed_heavy"
     return "heavy_heavy"
 
 
 def _draft_config_from_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
+    """Build the static tick-0 config fields used by the runtime recruiter."""
+    hidden_orders = [
+        o
+        for o in list(scenario.get("hidden_orders", []) or [])
+        if isinstance(o, dict)
+    ]
+    hidden_by_zone: dict[str, int] = {}
+    for order in hidden_orders:
+        zone_id = str(order.get("recon_zone_id", ""))
+        hidden_by_zone[zone_id] = hidden_by_zone.get(zone_id, 0) + 1
+    recon_zones = []
+    for zone in list(scenario.get("recon_zones", []) or []):
+        if not isinstance(zone, dict):
+            continue
+        zone_id = str(zone.get("id", ""))
+        recon_zones.append(
+            {
+                "id": zone_id,
+                "x": float(zone.get("x", 0.0)),
+                "y": float(zone.get("y", 0.0)),
+                "radius": float(zone.get("radius", 0.0)),
+                "active_tick": int(zone.get("active_tick", 0)),
+                "expire_tick": int(zone.get("expire_tick", 0)),
+                "hidden_order_count": int(
+                    hidden_by_zone.get(zone_id, 0)
+                ),
+            }
+        )
+    wind_forecast = []
+    for wind in list(scenario.get("wind_schedule", []) or []):
+        if not isinstance(wind, dict):
+            continue
+        tick = int(wind.get("tick", 0))
+        if tick <= 20:
+            wind_forecast.append(
+                {
+                    "tick": tick,
+                    "vx": float(wind.get("vx", 0.0)),
+                    "vy": float(wind.get("vy", 0.0)),
+                }
+            )
+    blackouts = []
+    for blackout in list(scenario.get("hub_blackouts", []) or []):
+        if not isinstance(blackout, dict):
+            continue
+        if int(blackout.get("warn_tick", 10**9)) <= 20:
+            blackouts.append(copy.deepcopy(blackout))
+    default_fleet = scenario.get("default_fleet") or scenario.get("drones") or []
     return {
+        "biome": str(scenario.get("biome", "")),
+        "map_size": MAX_MAP_SIZE,
+        "max_ticks": int(scenario.get("max_ticks", 240)),
         "hubs": copy.deepcopy(list(scenario.get("hubs", []))),
         "fleet_budget": int(scenario.get("fleet_budget", 1000)),
         "max_fleet_size": int(scenario.get("max_fleet_size", 14)),
@@ -1024,6 +1075,13 @@ def _draft_config_from_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
             drone_class: dict(DRONE_SPECS[drone_class])
             for drone_class in ("SCOUT", "RUNNER", "HEAVY")
         },
+        "default_fleet": copy.deepcopy(list(default_fleet)),
+        "initial_storms": copy.deepcopy(
+            list(scenario.get("storms", []) or [])
+        ),
+        "initial_wind_forecast": wind_forecast,
+        "initial_hub_blackouts": blackouts,
+        "initial_recon_zones": recon_zones,
     }
 
 
@@ -1055,9 +1113,11 @@ def sample_training_draft(
 ) -> list[dict[str, str]] | None:
     """Training-only deterministic mixed/heavy fleet draft sampler.
 
-    Mode mix by scenario seed mod 4: 0,1 -> v1 no-heavy recruiter draft;
-    2 -> mixed heavy (1-2 HEAVY); 3 -> heavy-heavy (>=50% HEAVY where
-    feasible). All returned drafts are validated within budget/max size.
+    Mode mix by scenario seed mod 4: 0,1 -> final v2 adaptive recruiter draft
+    (runtime distribution, config-only); 2 -> mixed heavy (1-2 HEAVY);
+    3 -> heavy-heavy (>=50% HEAVY where feasible). The explicit
+    ``v1_no_heavy`` control mode remains available via ``mode=``. All
+    returned drafts are validated within budget/max size.
     """
     if not isinstance(scenario, dict):
         return None
@@ -1069,6 +1129,8 @@ def sample_training_draft(
         return None
     budget = int(config["fleet_budget"])
     max_size = int(config["max_fleet_size"])
+    if chosen_mode == "v2_recruiter":
+        return recruit_fleet(config)
     if chosen_mode == "v1_no_heavy":
         # Explicitly disable WP-22 HEAVY soft guarantee/adaptation so this
         # control mode keeps the historical no-HEAVY composition.

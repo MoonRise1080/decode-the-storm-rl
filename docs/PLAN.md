@@ -123,7 +123,7 @@ User-confirmed v2 direction (2026-12-30). **Primary objective: zero crashes.** S
   3. Implement mission scheduler v2: storm crossing, recon continuation, no-panic abort, payload/heavy assignment (**WP-21**).
   4. Implement adaptive recruiter v2 with heavy soft guarantee (**WP-22**).
   5. Final v2 alignment retrain, integration, hardening, and acceptance (**WP-23**); preserve v1 weights/artifacts and keep runtime stdlib + NumPy + `skyfleet` only.
-- **Implementation status (2027-01-02):** WP-19, WP-20, WP-21, and WP-22 are DONE (see `docs/PROGRESS.md`); WP-23 final alignment retrain/hardening/acceptance remains pending. `FEATURE_VERSION=3` / `feature_schema="v2"` remains the runtime schema; v1 weights/artifacts are archived for comparison (`training/archive/v1_wp16_run4/`, `rl/weights/archive/v1_policy.npz`). Current default `rl/weights/policy.npz` comes from a fresh 125×4 user training run (best iteration 49); WP-23 will archive/export final aligned weights.
+- **Implementation status (2027-01-02):** WP-19, WP-20, WP-21, WP-22, and WP-23 are DONE (see `docs/PROGRESS.md`). Final v2 model = 125-iteration × 4-PPO-epoch alignment retrain (`checkpoint_iteration=124`, `checkpoint_source="best"`, `FEATURE_VERSION=3` / `feature_schema="v2"`) with 50% final v2 recruiter / 25% mixed-heavy / 25% heavy-heavy training drafts. Final runtime results (zero crashes/NFZ/invalid): public Final 345.52 (Avg 372.13, Min 283.42), validation-16 Final 300.19 (Avg 315.19, Min 265.18), v2-stress Final 271.11 (Avg 290.92, Min 224.88); deterministic + dependency audit + CPU limits pass. v1 baseline and pre-WP-23 v2 artifacts remain archived (`training/archive/v1_wp16_run4/`, `rl/weights/archive/`). Known limitation: v2 final scores below v1 final (public 452.42 / validation 316.57) due to guaranteed HEAVY + conservative v2 reserve/NFZ safety behavior.
 
 ## 4. Reward System
 
@@ -208,7 +208,7 @@ Training/scenario generation may read public scenario JSONs for schema/validatio
 6. **Tuning and final integration**
    - Improve weak maps, profile CPU (<=125 ms/tick avg, <=2s/tick wall), verify determinism, integrate runtime weights/modules.
 7. **V2 storm/NFZ/recon/heavy-aware model (WP-19…WP-23)**
-   - Retrain v2 feature/policy weights first, then storm-aware route simulator + NFZ forward planner, mission scheduler with recon continuation, adaptive heavy recruiter, and final v2 alignment retrain/acceptance. See section 3.6 and `docs/WORK-PROCESS.md`. Current status: WP-19, WP-20, WP-21, WP-22 DONE; WP-23 final retrain/acceptance pending.
+   - Retrain v2 feature/policy weights first, then storm-aware route simulator + NFZ forward planner, mission scheduler with recon continuation, adaptive heavy recruiter, and final v2 alignment retrain/acceptance. See section 3.6 and `docs/WORK-PROCESS.md`. Current status: WP-19, WP-20, WP-21, WP-22, WP-23 DONE (v2 complete).
 
 ## 8. Testing Commands
 

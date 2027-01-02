@@ -912,9 +912,46 @@ class MotionPlanner:
         wind = predictor.wind_at(tick)
         drift_x = WIND_DRIFT_FACTOR * float(wind.get("vx", 0.0))
         drift_y = WIND_DRIFT_FACTOR * float(wind.get("vy", 0.0))
+        visible_zones = predictor.visible_nfzs_at(tick)
         for hub in sorted(hubs, key=lambda h: (str(h.get("id", "")),)):
             hx = float(hub["x"])
             hy = float(hub["y"])
+            covering_zones = [
+                z
+                for z in visible_zones
+                if distance(hx, hy, float(z["x"]), float(z["y"]))
+                <= max(0.0, float(z["radius"]))
+            ]
+            warning_emergency = False
+            if covering_zones:
+                # Normally visible NFZ pads (warning + active) are hard-avoided.
+                # Emergency exception: if no safe pad is reachable, the only way
+                # to avoid a crash is to dock at a hub in a WARNING zone before
+                # the zone becomes active; being docked is NFZ-safe in engine.
+                if any(
+                    str(z.get("status", "ACTIVE")).upper() != "WARNING"
+                    for z in covering_zones
+                ):
+                    continue
+                earliest_start = min(
+                    int(z.get("start_tick", tick + 1))
+                    for z in covering_zones
+                )
+                est = estimate_direct_route(
+                    drone,
+                    hx,
+                    hy,
+                    tick=tick,
+                    predictor=predictor,
+                )
+                if int(est["end_tick"]) >= earliest_start:
+                    continue
+                if (
+                    float(est["energy"]) + cfg.dock_battery_margin
+                    > float(drone.get("battery", 0.0)) + 1e-9
+                ):
+                    continue
+                warning_emergency = True
             aims = [
                 (hx, hy),
                 _wind_compensated_aim(drone, hx, hy, tick, predictor, map_size),
@@ -940,12 +977,6 @@ class MotionPlanner:
                         x, y, predictor.active_nfzs_at(tick)
                     ):
                         continue
-                if any(
-                    distance(hx, hy, float(z["x"]), float(z["y"]))
-                    <= max(0.0, float(z["radius"]))
-                    for z in predictor.visible_nfzs_at(tick)
-                ):
-                    continue
                 sim_after = dict(drone)
                 sim_after["x"] = float(pred["x"])
                 sim_after["y"] = float(pred["y"])
@@ -966,8 +997,14 @@ class MotionPlanner:
                 dist_hub = distance(
                     float(pred["x"]), float(pred["y"]), hx, hy
                 )
+                if warning_emergency:
+                    reserve_stage = 1
+                else:
+                    reserve_stage = (
+                        0 if pads.get("reserve_feasible", False) else 2
+                    )
                 key = (
-                    0 if pads.get("reserve_feasible", False) else 1,
+                    reserve_stage,
                     -reserve_margin,
                     dist_hub,
                     str(hub.get("id", "")),

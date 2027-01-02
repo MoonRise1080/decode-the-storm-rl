@@ -339,8 +339,8 @@ class TestRecruiter(unittest.TestCase):
         self.assertIsNone(ctrl_a.select_fleet(no_hubs))
 
     def test_training_draft_mix_handoff_keeps_control_modes(self) -> None:
-        # Training draft sampler modes remain deterministic, valid, and the
-        # v1_no_heavy control cannot leak HEAVY through the v2 default recruiter.
+        # Training draft sampler modes are deterministic, valid, and the final
+        # v2 recruiter distribution is 50% of the mix alongside mixed/heavy.
         for seed in (0, 1, 2, 3):
             scenario = generate_scenario(seed)
             mode = draft_mix_mode(seed)
@@ -358,8 +358,8 @@ class TestRecruiter(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(draft, normalized)
             classes = [d["drone_class"] for d in draft]
-            if mode == "v1_no_heavy":
-                self.assertNotIn("HEAVY", classes)
+            if mode == "v2_recruiter":
+                self.assertIn("HEAVY", classes)
             elif mode == "mixed_heavy":
                 self.assertIn("HEAVY", classes)
                 self.assertLessEqual(classes.count("HEAVY"), 2)
@@ -367,7 +367,14 @@ class TestRecruiter(unittest.TestCase):
             else:
                 self.assertIn("HEAVY", classes)
 
-        # v2 default recruiter itself produces HEAVY on those same configs.
+        # Explicit v1_no_heavy control mode remains no-HEAVY and valid.
+        scenario = generate_scenario(0)
+        control = sample_training_draft(scenario, mode="v1_no_heavy")
+        self.assertIsNotNone(control)
+        assert control is not None
+        self.assertNotIn("HEAVY", [d["drone_class"] for d in control])
+
+        # v2 default recruiter itself produces HEAVY on the same config.
         config = {
             "hubs": scenario["hubs"],
             "fleet_budget": scenario["fleet_budget"],

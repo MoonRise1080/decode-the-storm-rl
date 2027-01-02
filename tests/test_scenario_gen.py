@@ -345,10 +345,10 @@ class TestScenarioGen(unittest.TestCase):
     def test_training_draft_sampler_mix_and_validity(self) -> None:
         self.assertEqual(
             [draft_mix_mode(seed) for seed in range(4)],
-            ["v1_no_heavy", "v1_no_heavy", "mixed_heavy", "heavy_heavy"],
+            ["v2_recruiter", "v2_recruiter", "mixed_heavy", "heavy_heavy"],
         )
         modes = [draft_mix_mode(seed) for seed in range(100)]
-        self.assertEqual(modes.count("v1_no_heavy"), 50)
+        self.assertEqual(modes.count("v2_recruiter"), 50)
         self.assertEqual(modes.count("mixed_heavy"), 25)
         self.assertEqual(modes.count("heavy_heavy"), 25)
 
@@ -369,8 +369,15 @@ class TestScenarioGen(unittest.TestCase):
             self.assertEqual(errors, [])
             classes = [d["drone_class"] for d in draft]
             mode = draft_mix_mode(scenario["seed"])
-            if mode == "v1_no_heavy":
-                self.assertNotIn("HEAVY", classes)
+            if mode == "v2_recruiter":
+                from skyfleet.engine import SimulationEngine
+                from rl.recruiter import recruit_fleet
+
+                runtime_config = SimulationEngine(
+                    scenario, record_replay=False
+                ).get_init_config()
+                self.assertEqual(draft, recruit_fleet(runtime_config))
+                self.assertIn("HEAVY", classes)
             elif mode == "mixed_heavy":
                 self.assertIn("HEAVY", classes)
                 self.assertLessEqual(classes.count("HEAVY"), 2)
@@ -382,6 +389,13 @@ class TestScenarioGen(unittest.TestCase):
                 self.assertGreaterEqual(
                     classes.count("HEAVY") * 2, len(classes)
                 )
+        # Explicit v1_no_heavy control remains available and no-HEAVY.
+        control = sample_training_draft(
+            generate_v2_scenario(115000), mode="v1_no_heavy"
+        )
+        self.assertIsNotNone(control)
+        assert control is not None
+        self.assertNotIn("HEAVY", [d["drone_class"] for d in control])
         # Tiny budgets fall back gracefully to a valid draft.
         tiny = {
             "seed": 3,
