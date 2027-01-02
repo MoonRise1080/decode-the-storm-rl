@@ -25,7 +25,11 @@ from typing import Any, Sequence
 from skyfleet.helpers import DRONE_SPECS
 from skyfleet.validator import validate_fleet_draft
 
-from .recruiter import FleetRecruiter, recruit_fleet
+from .recruiter import (
+    NO_HEAVY_RECRUITER_CONFIG,
+    FleetRecruiter,
+    recruit_fleet,
+)
 
 BIOMES = (
     "valley",
@@ -1066,7 +1070,9 @@ def sample_training_draft(
     budget = int(config["fleet_budget"])
     max_size = int(config["max_fleet_size"])
     if chosen_mode == "v1_no_heavy":
-        return recruit_fleet(config)
+        # Explicitly disable WP-22 HEAVY soft guarantee/adaptation so this
+        # control mode keeps the historical no-HEAVY composition.
+        return recruit_fleet(config, NO_HEAVY_RECRUITER_CONFIG)
     feasible = _feasible_draft_compositions(budget, max_size)
     if not feasible:
         return recruit_fleet(config)

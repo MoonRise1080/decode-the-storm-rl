@@ -62,6 +62,7 @@ Analytic deterministic forward model reconstructed from `config` + `state` (no l
 - Enumerates/prunes valid class compositions and home-hub allocations within budget, evaluated with a fast surrogate/rollout inside the 5,000 ms init+draft CPU budget.
 - Learns/optimizes a prior over map features (hub layout, pads, hazards, recon zones, budget) for generalization.
 - Reward/objective: true scenario score (official score has **no bonus for unspent budget**, so leftover credits matter only as a constraint; do not sacrifice score for unspent budget unless explicitly desired).
+- **WP-22 adaptive recruiter v2 implementation (`rl/recruiter.py`):** config-only surrogate features (biome/default-fleet/recon heavy-order prior, hub/pad/spread layout, batching pressure, budget-per-slot scarcity/slot pressure, per-class speed/payload/endurance/cost physical index) drive effective SCOUT/RUNNER/HEAVY utilities and composition selection; soft guarantee keeps at least one `HEAVY` whenever a valid heavy-inclusive composition fits budget/max fleet size, before ranked pad-weighted hub allocation and strict draft validation/fallback. `NO_HEAVY_RECRUITER_CONFIG` preserves the historical no-HEAVY control for training-mix comparisons.
 
 ### 3.3 Shared Scheduler (long-horizon)
 
@@ -122,7 +123,7 @@ User-confirmed v2 direction (2026-12-30). **Primary objective: zero crashes.** S
   3. Implement mission scheduler v2: storm crossing, recon continuation, no-panic abort, payload/heavy assignment (**WP-21**).
   4. Implement adaptive recruiter v2 with heavy soft guarantee (**WP-22**).
   5. Final v2 alignment retrain, integration, hardening, and acceptance (**WP-23**); preserve v1 weights/artifacts and keep runtime stdlib + NumPy + `skyfleet` only.
-- **Implementation status (2026-12-31):** WP-19, WP-20, and WP-21 are DONE (see `docs/PROGRESS.md`); WP-22 is next and WP-23 remains pending. `FEATURE_VERSION=3` / `feature_schema="v2"` and the WP-19 weights remain the runtime schema/weights until WP-23 retrain.
+- **Implementation status (2027-01-02):** WP-19, WP-20, WP-21, and WP-22 are DONE (see `docs/PROGRESS.md`); WP-23 final alignment retrain/hardening/acceptance remains pending. `FEATURE_VERSION=3` / `feature_schema="v2"` remains the runtime schema; v1 weights/artifacts are archived for comparison (`training/archive/v1_wp16_run4/`, `rl/weights/archive/v1_policy.npz`). Current default `rl/weights/policy.npz` comes from a fresh 125×4 user training run (best iteration 49); WP-23 will archive/export final aligned weights.
 
 ## 4. Reward System
 
@@ -207,7 +208,7 @@ Training/scenario generation may read public scenario JSONs for schema/validatio
 6. **Tuning and final integration**
    - Improve weak maps, profile CPU (<=125 ms/tick avg, <=2s/tick wall), verify determinism, integrate runtime weights/modules.
 7. **V2 storm/NFZ/recon/heavy-aware model (WP-19…WP-23)**
-   - Retrain v2 feature/policy weights first, then storm-aware route simulator + NFZ forward planner, mission scheduler with recon continuation, adaptive heavy recruiter, and final v2 alignment retrain/acceptance. See section 3.6 and `docs/WORK-PROCESS.md`. Current status: WP-19, WP-20, WP-21 DONE; WP-22 adaptive recruiter v2 next; WP-23 final retrain/acceptance pending.
+   - Retrain v2 feature/policy weights first, then storm-aware route simulator + NFZ forward planner, mission scheduler with recon continuation, adaptive heavy recruiter, and final v2 alignment retrain/acceptance. See section 3.6 and `docs/WORK-PROCESS.md`. Current status: WP-19, WP-20, WP-21, WP-22 DONE; WP-23 final retrain/acceptance pending.
 
 ## 8. Testing Commands
 

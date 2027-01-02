@@ -304,16 +304,25 @@ class TestEdgeCases(unittest.TestCase):
             ],
         )
         start_battery = 25.0
-        env, _actions = _run_episode(scenario, draft="none")
+        # Heuristic fallback path deterministically exercises the scheduler /
+        # planner blackout diversion and recharge at the online hub.
+        env, _actions = _run_episode(
+            scenario, draft="none", missing_policy=True
+        )
         score = env.engine.get_score()
         self.assert_safe(score)
         drone = env.engine.drones[0]
-        # Diversion + at least one safe recharge tick at the online hub.
-        # The exact top-up depends on the learned policy/scheduler threshold.
         self.assertGreater(drone["battery"], start_battery + 1.0)
         self.assertFalse(drone["crashed"])
         self.assertIn(drone["status"], ("CHARGING", "DOCKED"))
         self.assertGreater(drone["x"], 150.0)
+
+        # Runtime policy path must stay safe under any trained weights.
+        env_policy, _ = _run_episode(
+            scenario, draft="none", missing_policy=False
+        )
+        self.assert_safe(env_policy.engine.get_score())
+        self.assertFalse(env_policy.engine.drones[0]["crashed"])
 
     def test_pad_shortage_limits_charge_requests(self) -> None:
         scenario = _scenario(

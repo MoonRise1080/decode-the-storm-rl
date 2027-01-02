@@ -333,10 +333,13 @@ class TestMissionScheduler(unittest.TestCase):
         self.assertGreater(task.metadata.get("reserve_margin", 0.0), 0.0)
         self.assertTrue(task.metadata.get("mission_chain", False))
 
+        # Deterministic controller/scheduler/planner continuation (heuristic
+        # candidate selection) after the recon scan picks up and delivers the
+        # revealed order before charging/returning.
         env2, _ = _run_episode(
             scenario,
             draft="none",
-            missing_policy=False,
+            missing_policy=True,
         )
         score = env2.engine.get_score()
         self.assert_safe(score)

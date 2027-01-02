@@ -311,6 +311,7 @@ Sequential implementation plan derived from `docs/PLAN.md`. Each WP is designed 
 
 ### WP-22 — Adaptive recruiter v2 with heavy soft guarantee
 - **Depends on:** WP-21
+- **Status:** DONE (see `docs/PROGRESS.md`; WP-23 next)
 - **Purpose:** Replace the no-HEAVY recruiter prior with an adaptive config-only composition surrogate including heavy drones.
 - **Tasks:**
   - Remove default `heavy_utility=0` ban; build config-only surrogate estimating payload demand/order-weight prior, batching value, speed/battery/cost, hub/pad layout, and fleet-size/budget constraints.

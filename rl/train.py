@@ -34,7 +34,7 @@ import json
 import random
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import torch
@@ -1175,6 +1175,35 @@ def _plain_record(record: dict[str, Any]) -> dict[str, Any]:
     return plain
 
 
+def format_iteration_progress(
+    record: dict[str, Any], total_iterations: int
+) -> str:
+    """Format one live per-iteration training/eval progress line."""
+    last_iteration = max(0, int(total_iterations) - 1)
+    parts = [
+        f"iter={int(record.get('iteration', 0))}/{last_iteration}",
+        f"score={float(record.get('train_mean_score', 0.0)):.2f}",
+        f"reward={float(record.get('train_mean_reward', 0.0)):.4f}",
+        f"delivered={float(record.get('train_mean_delivered', 0.0)):.2f}",
+        f"crashes={float(record.get('train_mean_crashes', 0.0)):.2f}",
+        f"loss={float(record.get('ppo_total_loss', 0.0)):.4f}",
+        f"entropy={float(record.get('ppo_entropy', 0.0)):.4f}",
+    ]
+    if "eval_final_score" in record:
+        parts.extend(
+            [
+                f"eval_final={float(record['eval_final_score']):.2f}",
+                f"eval_avg={float(record.get('eval_avg_score', 0.0)):.2f}",
+                f"eval_min={float(record.get('eval_min_score', 0.0)):.2f}",
+                f"eval_best={float(record.get('eval_best_score', 0.0)):.2f}",
+                f"eval_crashes={int(record.get('eval_total_crashes', 0))}",
+            ]
+        )
+        if record.get("eval_is_new_best"):
+            parts.append("NEW_BEST")
+    return " ".join(parts)
+
+
 def train(
     config: TrainConfig | None = None,
     *,
@@ -1182,6 +1211,7 @@ def train(
     eval_scenarios: Sequence[dict[str, Any]] | None = None,
     policy: TorchPolicy | None = None,
     reward_config: RewardConfig | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> TrainResult:
     """Run a masked PPO training loop with checkpointing/logging/eval split."""
     cfg = config or TrainConfig()
@@ -1420,10 +1450,13 @@ def train(
                 )
 
             history.append(record)
+            plain_record = _plain_record(record)
             log_handle.write(
-                json.dumps(_plain_record(record), sort_keys=True) + "\n"
+                json.dumps(plain_record, sort_keys=True) + "\n"
             )
             log_handle.flush()
+            if progress_callback is not None:
+                progress_callback(plain_record)
 
     exported_path: Path | None = None
     numpy_policy: Policy | None = None
@@ -1629,18 +1662,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_scenarios_override = [tiny]
         if config.eval_scenarios > 0:
             eval_scenarios_override = [tiny]
+    def _on_iteration(record: dict[str, Any]) -> None:
+        print(
+            format_iteration_progress(record, int(config.iterations)),
+            flush=True,
+        )
+
+    print(
+        f"training start: iterations={int(config.iterations)} "
+        f"train_scenarios={int(config.train_scenarios)} "
+        f"eval_scenarios={int(config.eval_scenarios)} "
+        f"eval_every={int(config.eval_every)} "
+        f"ppo_epochs={int(config.ppo_epochs)}",
+        flush=True,
+    )
     result = train(
         config,
         scenarios=train_scenarios_override,
         eval_scenarios=eval_scenarios_override,
+        progress_callback=_on_iteration,
     )
-    for record in result.history:
-        print(
-            "iter={iteration} reward={train_mean_reward:.4f} "
-            "score={train_mean_score:.2f} loss={ppo_total_loss:.4f} "
-            "policy_loss={ppo_policy_loss:.4f} value_loss={ppo_value_loss:.4f} "
-            "entropy={ppo_entropy:.4f}".format(**record)
-        )
     print(f"checkpoint: {result.checkpoint_path}")
     if result.best_checkpoint_path:
         print(f"best checkpoint: {result.best_checkpoint_path}")
